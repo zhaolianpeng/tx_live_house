@@ -88,6 +88,85 @@ func ParseMFATicket(ticket string) (string, error) {
 	return uid, nil
 }
 
+// ---------------------------------------------------------------------------
+// v3.44 step-up ticket：高危操作的第二因子「新鲜度」证明。
+//
+// 问题：MFAEnabled 用户的访问 token 在整个 TTL（默认较长）内都有效，
+// 「token 被盗」与「口令被盗」本来就只隔一层——而像个人数据导出这类
+// 一次性拿走全量数据的操作，值得要求「刚刚」再验一次动态码，
+// 而不是「今天早些时候登录过」就行（NIST SP 800-63B 的 re-authentication）。
+//
+// 为什么是独立票据而不是往 token Claims 里塞 mfa_at：
+//   1. 网关模式下业务服务拿不到原始 token（Identity 只剩网关头），
+//      无法从旧 token 重签带新鲜度的 token；
+//   2. 不动 Claims 结构就不牵动所有 issueToken 调用点与网关校验，改动面最小；
+//   3. 票据只在需要的操作处检查，其它业务接口零成本。
+//
+// 与 MFATicket 的区别：那个证明「第一因子刚通过、还没验第二因子」，
+// 这个证明「第二因子刚刚通过」，是登录之后的再次升级验证。
+// 同样用 "stepup|" 域分离：与 token、mfa-ticket 三套格式共用一把密钥，
+// 不做域分离就可能出现「一个可以被当成另一个用」的路径。
+// ---------------------------------------------------------------------------
+
+// StepUpTicketTTL 是 step-up 票据的有效期，默认 10 分钟。
+//
+// 够用户在导出确认后完成一次下载流程，又不至于宽到失去「新鲜」的含义；
+// 上限压到 1 小时——再长的 step-up 就退化成普通登录态了。
+func StepUpTicketTTL() time.Duration {
+	v, err := time.ParseDuration(Env("MFA_STEPUP_TTL", "10m"))
+	if err != nil || v <= 0 || v > time.Hour {
+		return 10 * time.Minute
+	}
+	return v
+}
+
+// ErrStepUpTicket 表示 step-up 票据非法或已过期。
+var ErrStepUpTicket = errors.New("invalid or expired step-up ticket")
+
+func stepUpTicketMAC(payload string) string {
+	mac := hmac.New(sha256.New, []byte(JWTSecret()))
+	mac.Write([]byte("stepup|" + payload))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// SignStepUpTicket 在第二因子再次通过后签发一枚短时票据。
+// 载荷只含 uid 与过期时间，与 MFATicket 同构：多放信息就多一处泄露面。
+func SignStepUpTicket(uid string, ttl time.Duration) string {
+	if ttl <= 0 {
+		ttl = StepUpTicketTTL()
+	}
+	exp := time.Now().Add(ttl).Unix()
+	payload := uid + "|" + strconv.FormatInt(exp, 10)
+	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." + stepUpTicketMAC(payload)
+}
+
+// ParseStepUpTicket 校验 step-up 票据并取出 uid。
+// 只验签名与过期；「是否已被用过」由消费方自行决定——导出凭据本身
+// 一次性且绑 uid，票据在这里不需要额外的重放账本。
+func ParseStepUpTicket(ticket string) (string, error) {
+	parts := strings.Split(ticket, ".")
+	if len(parts) != 2 {
+		return "", ErrStepUpTicket
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return "", ErrStepUpTicket
+	}
+	payload := string(raw)
+	if subtle.ConstantTimeCompare([]byte(stepUpTicketMAC(payload)), []byte(parts[1])) != 1 {
+		return "", ErrStepUpTicket
+	}
+	uid, expStr, ok := strings.Cut(payload, "|")
+	if !ok || uid == "" {
+		return "", ErrStepUpTicket
+	}
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil || exp < time.Now().Unix() {
+		return "", ErrStepUpTicket
+	}
+	return uid, nil
+}
+
 // RecoverySecret 是恢复码校验值的密钥。
 //
 // 单独配置而不是直接复用 JWT 密钥：轮换 JWT 密钥不应该顺带作废所有

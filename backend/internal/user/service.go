@@ -147,6 +147,8 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/auth/mfa/setup", s.setupMFA)
 	mux.HandleFunc("POST /api/v1/auth/mfa/enable", s.enableMFA)
 	mux.HandleFunc("POST /api/v1/auth/mfa/verify", s.verifyMFA)
+	// v3.44 step-up：高危操作（导出申领）前的第二因子再验证，换取短时新鲜度票据。
+	mux.HandleFunc("POST /api/v1/auth/mfa/step-up", s.stepUpMFA)
 	mux.HandleFunc("POST /api/v1/auth/mfa/disable", s.disableMFA)
 	mux.HandleFunc("GET /api/v1/auth/mfa", s.mfaStatus)
 	// v3.43 MFA 死锁兜底：恢复码用尽 + 设备丢失时凭手机验证码重置恢复码

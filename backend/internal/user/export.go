@@ -79,6 +79,23 @@ func (s *Service) requestExport(w http.ResponseWriter, r *http.Request) {
 		shared.Fail(w, r, http.StatusNotFound, "用户不存在")
 		return
 	}
+
+	// v3.44 MFA 新鲜度闸门（step-up authentication）：已启用两步验证的用户，
+	// 导出申领必须携带有效的 step-up 票据（POST /auth/mfa/step-up 刚验过
+	// 动态码签发的短时票据）。token 在 TTL 内都有效，而导出是一次拿走
+	// 全量数据的操作——「今天登录过」不等于「此刻本人同意」，NIST SP 800-63B
+	// 的 re-authentication 正是给这类操作准备的。MFA 未开启的用户不受影响：
+	// 他们没有第二因子可验，强求只会把功能锁死（诚实边界，见 docs/compliance.md）。
+	if u.MFAEnabled && !requireStepUp(r, uid) {
+		shared.WriteJSON(w, http.StatusForbidden, shared.Envelope{
+			Code:      http.StatusForbidden,
+			Message:   "该账号已启用两步验证：导出前请先调用 POST /api/v1/auth/mfa/step-up 验证动态码，并在请求头 X-MFA-StepUp 携带返回的票据",
+			Data:      map[string]any{"mfa_stepup_required": true},
+			RequestID: shared.RequestID(r),
+		})
+		return
+	}
+
 	var in struct {
 		Passphrase string `json:"passphrase"`
 	}

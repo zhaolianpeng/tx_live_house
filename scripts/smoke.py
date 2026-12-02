@@ -2270,6 +2270,80 @@ def main():
     code, d = call("POST", "/api/v1/admin/users/usr_x/mfa-disable", {"reason": "smoke"})
     check("v3.43 未登录不可调用 MFA 兜底停用", code in (401, 403), f"code={code}")
 
+    # ---------------- v3.44 高危操作 MFA step-up（导出前的二次验证） ----------------
+    print("\n  -- v3.44 高危操作 MFA step-up --")
+
+    # 注册一个开启两步验证的账号作为主角。
+    mfa44_phone = "138" + "75931655"
+    code, d = call("POST", "/api/v1/auth/register",
+                   {"phone": mfa44_phone, "password": "StepUp@42Qm", "nickname": "新鲜度"})
+    check("v3.44 step-up 账号注册", code == 201, f"code={code}")
+    code, d = call("POST", "/api/v1/auth/login", {"phone": mfa44_phone, "password": "StepUp@42Qm"})
+    mfa44_tok = d.get("data", {}).get("token", "")
+    code, d = call("POST", "/api/v1/auth/mfa/setup", {}, token=mfa44_tok)
+    secret44 = d.get("data", {}).get("secret", "")
+    code, d = call("POST", "/api/v1/auth/mfa/enable", {"code": totp_code(secret44)}, token=mfa44_tok)
+    codes44 = d.get("data", {}).get("recovery_codes", [])
+    check("v3.44 step-up 账号开启两步验证", code == 200 and len(codes44) == 10,
+          f"code={code} codes={len(codes44)}")
+
+    # 未携带 step-up 票据申领导出：403 + mfa_stepup_required 标记。
+    code, d = call("POST", "/api/v1/account/export", {}, token=mfa44_tok)
+    check("v3.44 MFA 用户无票据导出被 403 拒绝（带引导标记）", code == 403
+          and d.get("data", {}).get("mfa_stepup_required") is True,
+          f"code={code} data={d.get('data')}")
+
+    # 错码 step-up：401。
+    code, d = call("POST", "/api/v1/auth/mfa/step-up", {"code": "000000"}, token=mfa44_tok)
+    check("v3.44 step-up 错码 401", code == 401, f"code={code} {d.get('message')}")
+
+    # 登录 challenge ticket 不能挪用为 step-up 票据（共用密钥、域分离）。
+    code, d = call("POST", "/api/v1/auth/login", {"phone": mfa44_phone, "password": "StepUp@42Qm"})
+    login_ticket44 = d.get("data", {}).get("ticket", "")
+    code, d = call("POST", "/api/v1/account/export", {}, token=mfa44_tok,
+                   extra_headers={"X-MFA-StepUp": login_ticket44})
+    check("v3.44 mfa-ticket 挪用为 step-up 票据被拒（域分离）", code == 403, f"code={code}")
+
+    # 正确动态码 → 短时票据（10 分钟）；带票据导出放行。
+    t44 = time.time() + 30  # 固定时间戳：重放断言必须复用同一枚码
+    code, d = call("POST", "/api/v1/auth/mfa/step-up",
+                   {"code": totp_code(secret44, t44)}, token=mfa44_tok)
+    su44 = d.get("data", {})
+    check("v3.44 正确动态码签发 step-up 票据（10 分钟）", code == 200 and su44.get("ticket", "") != ""
+          and int(su44.get("expires_in", 0)) == 600, f"code={code} expires_in={su44.get('expires_in')}")
+    code, d = call("POST", "/api/v1/account/export", {}, token=mfa44_tok,
+                   extra_headers={"X-MFA-StepUp": su44.get("ticket", "")})
+    check("v3.44 带有效票据导出放行（201）", code == 201, f"code={code} {d.get('message')}")
+
+    # 同一枚码重复 step-up：step 单调，必须被拒。
+    code, d = call("POST", "/api/v1/auth/mfa/step-up",
+                   {"code": totp_code(secret44, t44)}, token=mfa44_tok)
+    check("v3.44 重放同码 step-up 401（已被使用）", code == 401
+          and "已被使用" in (d.get("message") or ""), f"code={code} {d.get('message')}")
+
+    # 恢复码同样可以 step-up，且用掉即删。
+    code, d = call("POST", "/api/v1/auth/mfa/step-up",
+                   {"recovery_code": codes44[0]}, token=mfa44_tok)
+    su_rec44 = d.get("data", {})
+    check("v3.44 恢复码可 step-up 且余量 9", code == 200 and su_rec44.get("recovery_used") is True
+          and int(su_rec44.get("recovery_remaining", -1)) == 9,
+          f"code={code} remaining={su_rec44.get('recovery_remaining')}")
+    code, d = call("POST", "/api/v1/account/export", {}, token=mfa44_tok,
+                   extra_headers={"X-MFA-StepUp": su_rec44.get("ticket", "")})
+    check("v3.44 恢复码票据导出同样放行", code == 201, f"code={code}")
+
+    # 未开启两步验证的用户：step-up 明确拒绝，导出闸门不生效（诚实边界）。
+    plain44_phone = "138" + "75931656"
+    code, d = call("POST", "/api/v1/auth/register",
+                   {"phone": plain44_phone, "password": "Plain@42Qm", "nickname": "未开两步44"})
+    _ = d
+    code, d = call("POST", "/api/v1/auth/login", {"phone": plain44_phone, "password": "Plain@42Qm"})
+    plain44_tok = d.get("data", {}).get("token", "")
+    code, d = call("POST", "/api/v1/auth/mfa/step-up", {"code": "123456"}, token=plain44_tok)
+    check("v3.44 未开两步验证 step-up 400", code == 400, f"code={code}")
+    code, d = call("POST", "/api/v1/account/export", {}, token=plain44_tok)
+    check("v3.44 未开两步验证的用户导出不受影响", code == 201, f"code={code} {d.get('message')}")
+
     # ---------------- v3.13 异地登录告警（新网段登录） ----------------
     print("\n  -- v3.13 异地登录告警（通知本人，而不是只有改密才发信）--")
     # v3.9 的网段告警面向运营（「有没有人在批量撞库」），这一段面向用户本人

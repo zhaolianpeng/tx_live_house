@@ -327,17 +327,37 @@ export default function Account() {
   // v3.5：申领时可选设置口令。设置后换取得到的是 AES-256-GCM 加密信封——
   // 导出文件会离开服务器（本地 / 网盘 / 邮件附件），口令保护让文件本体不裸奔。
   // 下载后立即在浏览器里解密一次：既验证口令没输错，也给出可读的条目数。
+  // v3.44 step-up：已启用两步验证的用户，导出前要先验一次动态码。
+  // 票据 10 分钟内有效，期间多次导出不必反复输码；过期后服务端 403，
+  // 前端据此清掉票据重新引导输入。
   const [exportPass, setExportPass] = useState('')
+  const [exportStepUp, setExportStepUp] = useState('')
+  const [stepUpCode, setStepUpCode] = useState('')
   const [decrypted, setDecrypted] = useState<Record<string, unknown> | null>(null)
 
   async function exportData() {
     setBusy('export')
     try {
+      let stepTicket = exportStepUp
+      if (mfa?.enabled && !stepTicket) {
+        if (!stepUpCode.trim()) {
+          toast('需要动态码', '该账号已启用两步验证：导出前请在下方输入验证器动态码，再点击导出', 'error')
+          return
+        }
+        const su = await post<{ ticket: string; expires_in: number }>(
+          '/api/v1/auth/mfa/step-up', { code: stepUpCode.trim() })
+        stepTicket = su.ticket
+        setExportStepUp(su.ticket)
+        setStepUpCode('')
+      }
+      const exportHeaders: Record<string, string> = {}
+      if (stepTicket) exportHeaders['X-MFA-StepUp'] = stepTicket
       const ticket = await post<{
         token: string; expires_at: string; ttl_seconds: number
         encrypted?: boolean
         daily_limit: number; remaining: number
-      }>('/api/v1/account/export', exportPass ? { passphrase: exportPass } : {})
+      }>('/api/v1/account/export', exportPass ? { passphrase: exportPass } : {},
+        Object.keys(exportHeaders).length ? exportHeaders : undefined)
       const dlHeaders = exportPass ? { 'X-Export-Passphrase': exportPass } : undefined
       const pack = await get<{
         generated_at: string
@@ -379,7 +399,14 @@ export default function Account() {
       })
       toast('导出已完成', `凭据有效期 ${Math.round(ticket.ttl_seconds / 60)} 分钟，已一次性使用`)
     } catch (e) {
-      toast('导出失败', (e as Error).message, 'error')
+      const msg = (e as Error).message || ''
+      if (msg.includes('step-up') || msg.includes('两步验证')) {
+        // 服务端 403（票据缺失 / 过期 / 换人）：清掉票据重新引导输入，而不是让用户卡死。
+        setExportStepUp('')
+        toast('需要重新验证动态码', msg, 'error')
+      } else {
+        toast('导出失败', msg, 'error')
+      }
     } finally { setBusy('') }
   }
 
@@ -713,6 +740,22 @@ export default function Account() {
               <input type="password" value={exportPass} onChange={(e) => setExportPass(e.target.value)}
                 placeholder="留空则导出明文 JSON；填写则文件以 AES-256-GCM 加密" autoComplete="new-password" />
             </div>
+            {mfa?.enabled && (
+              <div className="field mt-8">
+                {exportStepUp ? (
+                  <div className="small">
+                    <span className="muted">已通过两步验证（票据 10 分钟内有效）</span>{' '}
+                    <button className="btn btn-sm" onClick={() => { setExportStepUp(''); setStepUpCode('') }}>重新验证</button>
+                  </div>
+                ) : (
+                  <>
+                    <label>验证器动态码（导出前需二次验证）</label>
+                    <input value={stepUpCode} onChange={(e) => setStepUpCode(e.target.value)}
+                      placeholder="6 位动态码" inputMode="numeric" autoComplete="one-time-code" />
+                  </>
+                )}
+              </div>
+            )}
             <div className="tiny dim">
               每次导出由服务端签发一枚 <strong>10 分钟有效、一次性使用、绑定本人</strong> 的凭据；
               申领与换取都会写入哈希审计链，便于事后追溯。同一账号 24 小时内最多申领 3 次。
