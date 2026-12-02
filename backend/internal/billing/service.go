@@ -365,6 +365,12 @@ func (s *Service) refund(w http.ResponseWriter, r *http.Request) {
 		shared.Fail(w, r, http.StatusForbidden, "无权对该订单发起退款")
 		return
 	}
+	// v3.45 step-up：本人经网关发起的退款要求第二因子新鲜度票据
+	//（管理员 / 内网服务有自己的鉴权与审计路径，不受本闸门约束）。
+	if !shared.IsInternal(r) && role != "admin" && !requireMoneyStepUp(r, uid) {
+		stepUpForbidden(w, r)
+		return
+	}
 	o, ok, mutErr := s.orders.Mutate(id, func(v *shared.Order) error {
 		// 已退款 → 幂等成功（同一笔钱不能退两次，但重复投递也不该报错）；
 		// 已结算 → 409（钱已分账给服务者，必须走线下对账，不能由系统自动退）。

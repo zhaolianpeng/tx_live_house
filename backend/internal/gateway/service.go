@@ -379,7 +379,7 @@ func (s *Service) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r2 := r.Clone(r.Context())
-	for _, h := range []string{"X-User-ID", "X-User-Role", "X-User-Name", "X-Gateway", "X-Internal-Token", "X-Room-Token"} {
+	for _, h := range []string{"X-User-ID", "X-User-Role", "X-User-Name", "X-Gateway", "X-Internal-Token", "X-Room-Token", "X-User-MFA"} {
 		r2.Header.Del(h)
 	}
 	r2.Header.Set("X-Gateway", "1")
@@ -423,7 +423,7 @@ func (s *Service) serveAPI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 客户端可能伪造身份头，先全部清除，再由网关注入可信身份。
-	for _, h := range []string{"X-User-ID", "X-User-Role", "X-User-Name", "X-Gateway", "X-Internal-Token"} {
+	for _, h := range []string{"X-User-ID", "X-User-Role", "X-User-Name", "X-Gateway", "X-Internal-Token", "X-User-MFA"} {
 		r.Header.Del(h)
 	}
 	var claims shared.Claims
@@ -475,6 +475,13 @@ func (s *Service) serveAPI(w http.ResponseWriter, r *http.Request) {
 	r.Header.Set("X-User-ID", claims.Sub)
 	r.Header.Set("X-User-Role", claims.Role)
 	r.Header.Set("X-User-Name", claims.Name)
+	// v3.45：MFA 开启状态随可信头下发。资金高危操作（退款 / 余额退现）的
+	// step-up 新鲜度闸门只对 MFAEnabled 用户生效，而 billing 等下游服务
+	// 拿不到用户表——MFA 与否由签发 token 时的 claims.MFA 给出，
+	// 客户端伪造不了（同组头已先剥离）。
+	if claims.MFA {
+		r.Header.Set("X-User-MFA", "1")
+	}
 	if rid := shared.RequestID(r); rid != "" {
 		r.Header.Set("X-Request-ID", rid)
 	}

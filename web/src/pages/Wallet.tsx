@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api, get, post, fmtFen, fmtTime, fmtCoins, coinsFromFen, coinKindName, couponKindName, couponStatusName, COINS_PER_YUAN } from '../api/client'
 import type { CoinAccount, CoinEntry, CoinPackage, Coupon, ReferralInfo } from '../api/client'
+import { mfaEnabled, stepUp, isStepUpError, stepUpHeaders } from '../api/stepup'
 import { useApp } from '../context'
 import { PageHead, Notice, StatCard, Card, Badge, Empty, Modal } from '../components/ui'
 
@@ -20,6 +21,11 @@ export default function Wallet() {
   const [refundOpen, setRefundOpen] = useState(false)
   const [refundCoins, setRefundCoins] = useState('')
   const [reason, setReason] = useState('')
+  // v3.45 step-up：MFA 用户退现前需验一次动态码，票据 10 分钟内复用。
+  const [mfaOn, setMfaOn] = useState(false)
+  const [suTicket, setSuTicket] = useState('')
+  const [suCode, setSuCode] = useState('')
+  useEffect(() => { mfaEnabled().then(setMfaOn).catch(() => {}) }, [])
   // v3.24 权益券：券包里同时展示邀请入口（奖励是券，不是现金）。
   const [coupons, setCoupons] = useState<any>(null)
   const [bindCode, setBindCode] = useState('')
@@ -100,11 +106,25 @@ export default function Wallet() {
     }
     setBusy('refund')
     try {
-      const r = await post<any>('/api/v1/coins/refund', { coins, reason: reason.trim() })
+      if (mfaOn && !suTicket) {
+        if (!suCode.trim()) {
+          toast('需要动态码', '该账号已启用两步验证：退现前请在下方输入验证器动态码', 'error')
+          return
+        }
+        setSuTicket(await stepUp(suCode))
+        setSuCode('')
+      }
+      const r = await post<any>('/api/v1/coins/refund', { coins, reason: reason.trim() }, stepUpHeaders(suTicket))
       toast('退款已受理', `${r.refunded_coins} 金币按 1:10 折 ${fmtFen(r.refunded_fen)} 原路退回`)
       setRefundOpen(false); setRefundCoins(''); setReason(''); load()
     } catch (e) {
-      toast('退款失败', (e as Error).message, 'error')
+      const msg = (e as Error).message || ''
+      if (isStepUpError(msg)) {
+        setSuTicket('')  // 票据过期 / 换人：清掉重新引导输入
+        toast('需要重新验证动态码', msg, 'error')
+      } else {
+        toast('退款失败', msg, 'error')
+      }
     } finally {
       setBusy('')
     }
@@ -343,6 +363,23 @@ export default function Wallet() {
             <label>退现原因（选填）</label>
             <input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="例如：暂时不用了" />
           </div>
+          {mfaOn && (
+            <div className="field mt-16">
+              {suTicket ? (
+                <div className="field-hint">
+                  已通过两步验证（票据 10 分钟内有效）
+                  <button className="btn btn-sm" style={{ marginLeft: 8 }}
+                    onClick={() => { setSuTicket(''); setSuCode('') }}>重新验证</button>
+                </div>
+              ) : (
+                <>
+                  <label>验证器动态码（退现前需二次验证）</label>
+                  <input value={suCode} onChange={(e) => setSuCode(e.target.value)}
+                    placeholder="6 位动态码" inputMode="numeric" autoComplete="one-time-code" />
+                </>
+              )}
+            </div>
+          )}
         </Modal>
       )}
     </>

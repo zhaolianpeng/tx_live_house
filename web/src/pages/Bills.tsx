@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { get, post, fmtFen, fmtTime, stateName, stateBadge } from '../api/client'
 import type { Order, LedgerEntry } from '../api/client'
+import { mfaEnabled, stepUp, isStepUpError, stepUpHeaders } from '../api/stepup'
 import { useApp } from '../context'
 import { PageHead, Notice, StatCard, Card, Badge, Empty } from '../components/ui'
 
@@ -13,6 +14,13 @@ export default function Bills() {
   const { toast, tick } = useApp()
   const [orders, setOrders] = useState<Order[]>([])
   const [ledger, setLedger] = useState<LedgerEntry[]>([])
+  // v3.45 step-up：MFA 用户退款前需验一次动态码，票据 10 分钟内所有退款复用。
+  const [mfaOn, setMfaOn] = useState(false)
+  const [suTicket, setSuTicket] = useState('')
+  const [suCode, setSuCode] = useState('')
+  const [suBusy, setSuBusy] = useState(false)
+
+  useEffect(() => { mfaEnabled().then(setMfaOn).catch(() => {}) }, [])
 
   function load() {
     get<any>('/api/v1/bills').then((d) => {
@@ -22,13 +30,40 @@ export default function Bills() {
   }
   useEffect(load, [tick])
 
-  async function refund(id: string) {
+  async function verifyStepUp() {
+    if (!suCode.trim()) {
+      toast('请输入动态码', '验证器 App 当前展示的 6 位码', 'error')
+      return
+    }
+    setSuBusy(true)
     try {
-      await post('/api/v1/orders/' + id + '/refund', { reason: '用户主动申请退款' })
+      setSuTicket(await stepUp(suCode))
+      setSuCode('')
+      toast('已通过两步验证', '票据 10 分钟内有效，期间退款无需重复输码')
+    } catch (e) {
+      toast('验证失败', (e as Error).message, 'error')
+    } finally {
+      setSuBusy(false)
+    }
+  }
+
+  async function refund(id: string) {
+    if (mfaOn && !suTicket) {
+      toast('需要动态码', '该账号已启用两步验证：请先在上方完成动态码验证，再申请退款', 'error')
+      return
+    }
+    try {
+      await post('/api/v1/orders/' + id + '/refund', { reason: '用户主动申请退款' }, stepUpHeaders(suTicket))
       toast('退款已受理', '款项将按原支付渠道退回')
       load()
     } catch (e) {
-      toast('退款失败', (e as Error).message, 'error')
+      const msg = (e as Error).message || ''
+      if (isStepUpError(msg)) {
+        setSuTicket('')  // 票据过期 / 换人：清掉重新引导输入
+        toast('需要重新验证动态码', msg, 'error')
+      } else {
+        toast('退款失败', msg, 'error')
+      }
     }
   }
 
@@ -43,6 +78,27 @@ export default function Bills() {
         资金链路为「用户 → 持牌支付机构 → 平台订单 → 服务者对公分账」。平台不设用户提现、不设虚拟币转让/赠送（金币为单用途预付，余额可原路退现）、
         不设资金池、不设抽奖与多级返佣；未消耗的预授权金额按原渠道退回。
       </Notice>
+
+      {mfaOn && (
+        <Card className="mt-16" title={suTicket ? undefined : '退款前二次验证'}
+          note={suTicket ? undefined : '已启用两步验证的账号，退款前需验一次动态码（NIST re-authentication）'}>
+          {suTicket ? (
+            <div className="small">
+              <span className="muted">已通过两步验证（票据 10 分钟内有效）</span>{' '}
+              <button className="btn btn-sm" onClick={() => { setSuTicket(''); setSuCode('') }}>重新验证</button>
+            </div>
+          ) : (
+            <div className="row">
+              <input style={{ maxWidth: 180 }} value={suCode} onChange={(e) => setSuCode(e.target.value)}
+                placeholder="6 位动态码" inputMode="numeric" autoComplete="one-time-code"
+                onKeyDown={(e) => { if (e.key === 'Enter') verifyStepUp() }} />
+              <button className="btn btn-primary btn-sm" disabled={suBusy} onClick={verifyStepUp}>
+                {suBusy ? '验证中…' : '验证动态码'}
+              </button>
+            </div>
+          )}
+        </Card>
+      )}
 
       <div className="grid grid-4 mt-16">
         <StatCard label="订单总数" value={orders.length} foot="含全部状态" />

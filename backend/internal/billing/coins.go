@@ -170,6 +170,12 @@ func (s *Service) coinRefundBalance(w http.ResponseWriter, r *http.Request) {
 		shared.Fail(w, r, http.StatusUnauthorized, "请先登录")
 		return
 	}
+	// v3.45 step-up：余额退现是平台内资金变现金的唯一出口，与订单退款
+	// 同样要求第二因子新鲜度（管理员豁免，未开 MFA 的用户闸门不生效）。
+	if role != "admin" && !requireMoneyStepUp(r, uid) {
+		stepUpForbidden(w, r)
+		return
+	}
 	var in struct {
 		Coins  int    `json:"coins"`
 		Reason string `json:"reason"`

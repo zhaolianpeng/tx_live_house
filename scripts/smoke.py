@@ -2344,6 +2344,89 @@ def main():
     code, d = call("POST", "/api/v1/account/export", {}, token=plain44_tok)
     check("v3.44 未开两步验证的用户导出不受影响", code == 201, f"code={code} {d.get('message')}")
 
+    # ---------------- v3.45 资金高危操作 step-up（退款 / 余额退现） ----------------
+    print("\n  -- v3.45 资金高危操作 step-up --")
+
+    # 注册账号并开启两步验证。enable 响应自带一枚「已通过第二因子」的新 token
+    #（claims.MFA=true）——billing 的闸门依赖网关从该声明注入的 X-User-MFA
+    # 可信头，开 MFA 之前签发的旧 token 不带声明，测不出闸门。
+    # 也不必再走一次 verify 登录：那会消费下一个时间步的码，
+    # 与后面的 step-up 抢同一个 ±1 验证窗口。
+    mfa45_phone = "138" + "75931646"
+    code, d = call("POST", "/api/v1/auth/register",
+                   {"phone": mfa45_phone, "password": "StepUp@42Qm", "nickname": "资金新鲜度"})
+    check("v3.45 资金 step-up 账号注册", code == 201, f"code={code}")
+    code, d = call("POST", "/api/v1/auth/login", {"phone": mfa45_phone, "password": "StepUp@42Qm"})
+    tok45_old = d.get("data", {}).get("token", "")
+    code, d = call("POST", "/api/v1/auth/mfa/setup", {}, token=tok45_old)
+    secret45 = d.get("data", {}).get("secret", "")
+    code, d = call("POST", "/api/v1/auth/mfa/enable", {"code": totp_code(secret45)}, token=tok45_old)
+    codes45 = d.get("data", {}).get("recovery_codes", [])
+    mfa45_tok = d.get("data", {}).get("token", "")
+    check("v3.45 开启两步验证并换发带 MFA 声明的 token",
+          code == 200 and len(codes45) == 10 and mfa45_tok != "",
+          f"code={code} codes={len(codes45)}")
+
+    # 充值一笔并支付确认：同一笔 paid 充值单既测订单退款闸门，也测余额退现闸门。
+    code, rc45 = call("POST", "/api/v1/coins/recharge", {"package_id": "pkg_68"}, mfa45_tok)
+    oid45a = ((rc45.get("data") or {}).get("order") or {}).get("id", "")
+    code, _ = call("POST", f"/api/v1/orders/{oid45a}/pay", {"channel": "wechat_pay"}, mfa45_tok)
+    check("v3.45 MFA 用户充值并支付（680 金币入账）", code == 200, f"code={code}")
+
+    # ① 余额退现无票据：403 + mfa_stepup_required，余额一分不能动。
+    code, d = call("POST", "/api/v1/coins/refund", {}, token=mfa45_tok)
+    check("v3.45 MFA 用户余额退现无票据被 403 拒绝", code == 403
+          and d.get("data", {}).get("mfa_stepup_required") is True,
+          f"code={code} data={d.get('data')}")
+
+    # ② 登录 challenge ticket 挪用为 step-up 票据（域分离）。
+    code, d = call("POST", "/api/v1/auth/login", {"phone": mfa45_phone, "password": "StepUp@42Qm"})
+    lt45 = d.get("data", {}).get("ticket", "")
+    code, d = call("POST", "/api/v1/coins/refund", {}, token=mfa45_tok,
+                   extra_headers={"X-MFA-StepUp": lt45})
+    check("v3.45 mfa-ticket 挪用为退现票据被拒（域分离）", code == 403, f"code={code}")
+
+    # ③ 订单退款无票据：同样 403（两个资金出口独立设闸，只护一处等于没护）。
+    code, d = call("POST", f"/api/v1/orders/{oid45a}/refund", {"reason": "v3.45 冒烟"}, token=mfa45_tok)
+    check("v3.45 MFA 用户订单退款无票据被 403 拒绝", code == 403
+          and d.get("data", {}).get("mfa_stepup_required") is True, f"code={code}")
+    _, cur45 = call("GET", f"/api/v1/orders/{oid45a}", token=mfa45_tok)
+    check("v3.45 被拒退款不得改动订单状态", cur45.get("data", {}).get("state") == "paid",
+          f"state={cur45.get('data', {}).get('state')}")
+
+    # ④ step-up（下一步动态码）→ 票据；两个资金出口在票据有效期内复用。
+    # enable 只消费了当前步，+30 是下一步（±1 窗口内且未消费）。
+    t45 = time.time() + 30
+    code, d = call("POST", "/api/v1/auth/mfa/step-up",
+                   {"code": totp_code(secret45, t45)}, token=mfa45_tok)
+    su45 = d.get("data", {})
+    check("v3.45 动态码换发 step-up 票据", code == 200 and su45.get("ticket", "") != "",
+          f"code={code} expires_in={su45.get('expires_in')}")
+    code, d = call("POST", f"/api/v1/orders/{oid45a}/refund", {"reason": "v3.45 冒烟"}, token=mfa45_tok,
+                   extra_headers={"X-MFA-StepUp": su45.get("ticket", "")})
+    check("v3.45 带有效票据订单退款放行", code == 200, f"code={code} {d.get('message')}")
+    _, cur45 = call("GET", f"/api/v1/orders/{oid45a}", token=mfa45_tok)
+    check("v3.45 退款后订单转 refunded", cur45.get("data", {}).get("state") == "refunded",
+          f"state={cur45.get('data', {}).get('state')}")
+    code, d = call("POST", "/api/v1/coins/refund", {}, token=mfa45_tok,
+                   extra_headers={"X-MFA-StepUp": su45.get("ticket", "")})
+    check("v3.45 带有效票据余额全额退现放行（票据期内复用）", code == 200
+          and int((d.get("data") or {}).get("refunded_coins", 0)) == 680,
+          f"code={code} coins={(d.get('data') or {}).get('refunded_coins')}")
+
+    # ⑤ 未开启两步验证的用户：闸门完全不生效。
+    plain45_phone = "138" + "75931647"
+    code, d = call("POST", "/api/v1/auth/register",
+                   {"phone": plain45_phone, "password": "Plain@42Qm", "nickname": "未开两步45b"})
+    _ = d
+    code, d = call("POST", "/api/v1/auth/login", {"phone": plain45_phone, "password": "Plain@42Qm"})
+    plain45_tok = d.get("data", {}).get("token", "")
+    code, rc45p = call("POST", "/api/v1/coins/recharge", {"package_id": "pkg_6"}, plain45_tok)
+    oid45p = ((rc45p.get("data") or {}).get("order") or {}).get("id", "")
+    code, _ = call("POST", f"/api/v1/orders/{oid45p}/pay", {"channel": "wechat_pay"}, plain45_tok)
+    code, d = call("POST", "/api/v1/coins/refund", {}, token=plain45_tok)
+    check("v3.45 未开两步验证的用户余额退现不受影响", code == 200, f"code={code} {d.get('message')}")
+
     # ---------------- v3.13 异地登录告警（新网段登录） ----------------
     print("\n  -- v3.13 异地登录告警（通知本人，而不是只有改密才发信）--")
     # v3.9 的网段告警面向运营（「有没有人在批量撞库」），这一段面向用户本人
