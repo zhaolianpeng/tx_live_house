@@ -1,9 +1,7 @@
 package shared
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
+	"os"
 	"strings"
 )
 
@@ -36,6 +34,18 @@ func ReconEndpoint() string { return strings.TrimSpace(Env("RECON_ENDPOINT", "")
 
 func ReconSecret() string { return strings.TrimSpace(Env("RECON_SECRET", "")) }
 
+// ReconKeys 与 PayKeys 同一套轮换语义（v3.41）：`key_id:secret` 逗号分隔，
+// 第一枚为活跃密钥（出站拉取签名），其余为宽限期；裸值兼容为单密钥。
+func ReconKeys() []PayKey {
+	keys, problem := ParseSecretKeys(strings.TrimSpace(os.Getenv("RECON_SECRET")), "RECON_SECRET")
+	if problem != "" || len(keys) == 0 {
+		return []PayKey{{ID: DefaultSecretKeyID, Secret: ReconSecret()}}
+	}
+	return keys
+}
+
+func ActiveReconKeyID() string { return ReconKeys()[0].ID }
+
 func ReconChannel() string {
 	v := strings.TrimSpace(Env("RECON_CHANNEL", "wechat_pay"))
 	if v == "" {
@@ -54,16 +64,15 @@ func ReconAutoFetchReady() bool {
 		(p == "mock" && ReconMockFile() != "")
 }
 
-// SignReconRequest 给出站对账文件拉取请求签名，与支付出站签名同一契约
-// （HMAC-SHA256 + sha256= 前缀）。密钥独立于 PAY_SECRET——对账文件源是另一条
-// 通道，密钥不共享才能独立轮换。
+// SignReconRequest 用活跃对账密钥给出站拉取请求签名，与支付出站签名同一契约
+// （HMAC-SHA256 + sha256= 前缀）。出站请求同时携带 X-Recon-Key-ID 头。
+// 密钥独立于 PAY_SECRET——对账文件源是另一条通道，密钥不共享才能独立轮换。
 func SignReconRequest(body []byte) string {
-	mac := hmac.New(sha256.New, []byte(ReconSecret()))
-	mac.Write(body)
-	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	return hmacHex(ReconKeys()[0].Secret, body)
 }
 
 // ReconHTTPProblem 返回 http 模式配置缺口，供生产守卫复用；配置齐全返回空。
+// v3.41 起密钥格式由 ParseSecretKeys 校验（空段/重复 ID/缺 secret 拒绝）。
 func ReconHTTPProblem() string {
 	if ReconProvider() != "http" {
 		return ""
@@ -71,8 +80,8 @@ func ReconHTTPProblem() string {
 	if ReconEndpoint() == "" {
 		return "RECON_ENDPOINT"
 	}
-	if ReconSecret() == "" {
-		return "RECON_SECRET"
+	if _, problem := ParseSecretKeys(ReconSecret(), "RECON_SECRET"); problem != "" {
+		return problem
 	}
 	return ""
 }

@@ -129,6 +129,8 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /internal/reconcile/channel/{id}", s.channelReconcileDetail)
 	// v3.40 T+1 自动拉取：调度器状态与适配层配置（内网可观测）。
 	mux.HandleFunc("GET /internal/recon/status", s.reconStatus)
+	// v3.41 密钥轮换：活跃密钥与宽限期密钥的配置快照（绝不含密钥本身）。
+	mux.HandleFunc("GET /internal/payments/status", s.payKeyStatus)
 	// v3.24 服务者对公结算单（替代主播提现：平台分账后对公转账 + 开票，
 	// 不存在个人可提现余额）。
 	mux.HandleFunc("GET /api/v1/provider/settlements", s.providerSettlements)

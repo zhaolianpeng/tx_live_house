@@ -44,6 +44,21 @@ type payCallbackIn struct {
 	PaidAt    string `json:"paid_at"`
 }
 
+// payKeyStatus 内网快照：密钥轮换的配置状态（活跃密钥 ID、宽限期数量），
+// 供运维确认轮换进行到哪一步——绝不回显密钥本身。
+func (s *Service) payKeyStatus(w http.ResponseWriter, r *http.Request) {
+	if !shared.IsInternal(r) {
+		shared.Fail(w, r, http.StatusForbidden, "仅内网服务可查看支付密钥配置")
+		return
+	}
+	shared.OK(w, r, map[string]any{
+		"pay":        shared.PayKeyStatus(),
+		"recon":      map[string]any{"active_key_id": shared.ActiveReconKeyID()},
+		"provider":   shared.PayProvider(),
+		"mock_guard": "密钥列表变更通过环境变量 + 重启完成；本端点只读，不做任何写操作",
+	})
+}
+
 func (s *Service) payCallback(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
 	if err != nil {
@@ -51,6 +66,7 @@ func (s *Service) payCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := shared.VerifyPayCallback(
+		r.Header.Get("X-Pay-Key-ID"),
 		r.Header.Get("X-Pay-Timestamp"), r.Header.Get("X-Pay-Nonce"),
 		r.Header.Get("X-Pay-Signature"), body, time.Now(),
 	); err != nil {

@@ -3799,6 +3799,23 @@ def main():
     check("v3.40 默认配置无拉取轨迹", code == 200 and len(rcd40.get("attempts") or []) == 0,
           str(rcd40.get("attempts"))[:120])
 
+    # ---------------- v3.41 机构密钥轮换 ----------------
+    print("\n  -- v3.41 密钥轮换快照 --")
+
+    # 密钥配置快照：无令牌 403；默认裸密钥 = 单密钥（key_id=default）。
+    code, _ = call_abs(BILLING_BASE, "GET", "/internal/payments/status")
+    check("v3.41 密钥状态不对公网开放", code == 403, f"code={code}")
+    code, ks41 = call_abs(BILLING_BASE, "GET", "/internal/payments/status",
+                          extra_headers={"X-Internal-Token": INTERNAL_TOKEN})
+    ksd41 = ks41.get("data") or {}
+    pay41 = ksd41.get("pay") or {}
+    check("v3.41 默认裸密钥解析为单密钥快照", code == 200
+          and pay41.get("active_key_id") == "default" and pay41.get("grace_key_count") == 0
+          and (ksd41.get("recon") or {}).get("active_key_id") == "default", str(ksd41)[:200])
+    body41 = json.dumps(ksd41, ensure_ascii=False)
+    check("v3.41 快照不泄露密钥本身", "liveplatform-dev-pay-secret" not in body41
+          and "secret" not in json.dumps(pay41.get("key_ids") or []), body41[:160])
+
     # ---------------- v2.6 收口：v2.2 动作之后审计链仍完整 ----------------
     code, chain_tail = call("GET", "/api/v1/risk/audit-verify", token=admin_token)
     check("全链路收口后审计哈希链仍完整", code == 200

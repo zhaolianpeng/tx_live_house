@@ -134,8 +134,10 @@ func ValidateProductionConfig() error {
 		missing = append(missing, "MODERATION_PROVIDER(local|http)")
 	}
 	// v2.8：生产必须能验证支付机构回调，且不得保留「客户端直付」这条演示捷径。
-	if os.Getenv("PAY_SECRET") == "" {
-		missing = append(missing, "PAY_SECRET")
+	// v3.41：密钥格式升级校验——多密钥轮换列表必须为合法的 key_id:secret 段
+	//（空段/缺 ID/缺 secret/ID 重复都会让宽限期验签顺序不可预期）。
+	if _, problem := ParseSecretKeys(os.Getenv("PAY_SECRET"), "PAY_SECRET"); problem != "" {
+		missing = append(missing, problem)
 	}
 	// 直接读环境变量而不是 MockPayAllowed()：后者在生产恒为 false，
 	// 用它判断会让守卫永远通过。生产必须显式声明关闭。

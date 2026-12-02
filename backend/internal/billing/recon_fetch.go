@@ -219,6 +219,7 @@ func fetchStatementHTTP(ctx context.Context, channel, date string) ([]ChannelEnt
 		return nil, "failed", err
 	}
 	req.Header.Set("X-Recon-Signature", shared.SignReconRequest([]byte(channel+"|"+date)))
+	req.Header.Set("X-Recon-Key-ID", shared.ActiveReconKeyID())
 	resp, err := internalHTTPClient().Do(req)
 	if err != nil {
 		return nil, "failed", fmt.Errorf("拉取对账文件失败: %w", err)

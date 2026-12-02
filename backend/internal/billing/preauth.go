@@ -52,6 +52,8 @@ func (s *Service) callPayProvider(ctx context.Context, action string, payload ma
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Pay-Signature", shared.SignPayRequest(body))
+	// v3.41 轮换：出站签名用活跃密钥，key-id 让机构知道用哪枚验。
+	req.Header.Set("X-Pay-Key-ID", shared.ActivePayKeyID())
 	client := &http.Client{Timeout: 3 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
