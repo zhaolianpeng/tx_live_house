@@ -4,6 +4,8 @@ import {
   securityEventName,
 } from '../api/client'
 import type { User, Order, Session, Review, Booking, Favorite, Provider, Appeal, SecurityEvent } from '../api/client'
+import { registerPasskey, listPasskeys, deletePasskey, passkeySupported } from '../api/webauthn'
+import type { PasskeyCred } from '../api/webauthn'
 import { useApp } from '../context'
 import { PageHead, Notice, Badge, Card, StatCard, Empty } from '../components/ui'
 
@@ -278,6 +280,44 @@ export default function Account() {
     setDevices(out ? out.sessions || [] : null)
   }, [])
   useEffect(() => { loadDevices() }, [loadDevices, tick])
+
+  // ---------------- v3.59 通行密钥（passkey）管理 ----------------
+  // passkey 是「替代口令」的登录凭证：私钥不出设备、签名绑定来源域名，
+  // 钓鱼站拿到签名也无法回放。这里做绑定（注册）、列表与吊销；
+  // 吊销立即生效（服务端删除凭证后该密钥再也无法通过登录断言），
+  // 并给本人发站内信 + 写审计——「有人删了我的通行密钥」必须被看见。
+  const [passkeys, setPasskeys] = useState<PasskeyCred[] | null>(null)
+  const [passkeyName, setPasskeyName] = useState('')
+
+  const loadPasskeys = useCallback(async () => {
+    const out = await listPasskeys().catch(() => null)
+    setPasskeys(out ? out.items || [] : null)
+  }, [])
+  useEffect(() => { loadPasskeys() }, [loadPasskeys, tick])
+
+  async function bindPasskey() {
+    const name = (passkeyName || '').trim() || '通行密钥'
+    setBusy('wa-bind')
+    try {
+      const cred = await registerPasskey(name)
+      setPasskeyName('')
+      toast('通行密钥已绑定', `「${cred.name}」已生效，下次登录可直接使用（免输口令）`, 'ok')
+      await loadPasskeys()
+    } catch (e) {
+      toast('绑定失败', (e as Error).message || '浏览器拒绝了通行密钥请求', 'error')
+    } finally { setBusy('') }
+  }
+
+  async function removePasskey(id: string, name: string) {
+    if (!window.confirm(`确定移除通行密钥「${name}」吗？移除后该密钥立即无法登录你的账号。`)) return
+    setBusy('wa-' + id)
+    try {
+      await deletePasskey(id)
+      toast('通行密钥已移除', '该密钥已立即失效；若这不是你的操作，请立即修改密码', 'ok')
+      await loadPasskeys()
+    } catch (e) { toast('操作失败', (e as Error).message, 'error') }
+    finally { setBusy('') }
+  }
 
   // ---------------- v3.51 账号安全活动时间线（数据主体透明权） ----------------
   // 审计链的本人视图：改密、MFA 启停、设备吊销、注销申请这些「发生在
@@ -811,6 +851,54 @@ export default function Account() {
             {busy === 'logout-all' ? '处理中…' : '退出所有其它设备'}
           </button>
         </div>
+      </Card>
+
+      <Card title="通行密钥（passkey）" className="mt-16"
+        note="v3.59：绑定后可用设备自带的指纹/面容/屏幕锁直接登录，免输口令。私钥不出设备、签名绑定本站域名——钓鱼站拿到签名也无法使用">
+        {passkeys === null ? (
+          <div className="small dim mt-12">加载中…</div>
+        ) : (
+          <>
+            {passkeys.length === 0 ? (
+              <Empty text="还没有绑定通行密钥；绑定后可在登录页免口令一键登录" />
+            ) : (
+              <div className="table-wrap mt-12"><table>
+                <thead>
+                  <tr><th>名称</th><th>绑定时间</th><th></th></tr>
+                </thead>
+                <tbody>
+                  {passkeys.map((p) => (
+                    <tr key={p.id}>
+                      <td>{p.name}</td>
+                      <td>{fmtTime(p.created_at)}</td>
+                      <td>
+                        <button className="btn btn-sm" disabled={busy === 'wa-' + p.id}
+                          onClick={() => removePasskey(p.id, p.name)}>
+                          {busy === 'wa-' + p.id ? '移除中…' : '移除'}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table></div>
+            )}
+            {passkeySupported() ? (
+              <div className="row mt-16">
+                <input value={passkeyName} onChange={(e) => setPasskeyName(e.target.value)}
+                  placeholder="给这把密钥起个名字（如「iPhone 主力机」）" style={{ flex: 1 }} />
+                <button className="btn btn-primary" disabled={busy === 'wa-bind'} onClick={bindPasskey}>
+                  {busy === 'wa-bind' ? '请在设备上完成验证…' : '绑定新通行密钥'}
+                </button>
+              </div>
+            ) : (
+              <div className="tiny dim mt-8">当前浏览器不支持通行密钥（WebAuthn），可改用 Chrome / Edge / Safari 等现代浏览器。</div>
+            )}
+            <div className="tiny dim mt-8">
+              通行密钥替代口令，但<strong>不豁免</strong>敏感操作的二次验证（导出数据等仍要求新鲜度）；
+              启用两步验证的账号，口令登录路径仍按既有规则走。移除会立即生效并通知你本人。
+            </div>
+          </>
+        )}
       </Card>
 
       <Card title="安全活动时间线" className="mt-16"

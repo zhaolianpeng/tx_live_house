@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"liveplatform/internal/shared"
@@ -26,6 +27,10 @@ type Service struct {
 	loginNets shared.Storer[loginNet]
 	// sessions 是 v3.14 的登录会话记录（sid 即主键，见 loginsessions.go）。
 	sessions shared.Storer[loginSession]
+	// v3.59 WebAuthn：通行密钥凭证存储 + 一次性协议质询（见 webauthn.go）。
+	waCreds      shared.Storer[shared.WebAuthnCred]
+	waMu         sync.Mutex
+	waChallenges map[string]waChallenge
 }
 
 type loginGuard struct {
@@ -34,13 +39,15 @@ type loginGuard struct {
 
 func New() *Service {
 	s := &Service{
-		users:       shared.NewTable[shared.User]("users"),
-		tickets:     shared.NewTable[shared.ExportTicket]("export_tickets"),
-		guard:       &loginGuard{attempts: shared.NewTable[shared.LoginAttempt]("login_attempts")},
-		codes:       shared.NewTable[smsCode]("sms_codes"),
-		guardAlerts: shared.NewTable[guardAlert]("guard_alerts"),
-		loginNets:   shared.NewTable[loginNet]("login_nets"),
-		sessions:    shared.NewTable[loginSession]("login_sessions"),
+		users:        shared.NewTable[shared.User]("users"),
+		tickets:      shared.NewTable[shared.ExportTicket]("export_tickets"),
+		guard:        &loginGuard{attempts: shared.NewTable[shared.LoginAttempt]("login_attempts")},
+		codes:        shared.NewTable[smsCode]("sms_codes"),
+		guardAlerts:  shared.NewTable[guardAlert]("guard_alerts"),
+		loginNets:    shared.NewTable[loginNet]("login_nets"),
+		sessions:     shared.NewTable[loginSession]("login_sessions"),
+		waCreds:      shared.NewTable[shared.WebAuthnCred]("webauthn_creds"),
+		waChallenges: make(map[string]waChallenge),
 	}
 	s.seed()
 	return s
@@ -163,6 +170,13 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/auth/mfa/recovery-request", s.requestMFARecovery)
 	mux.HandleFunc("POST /api/v1/auth/mfa/recovery-confirm", s.confirmMFARecovery)
 	mux.HandleFunc("POST /internal/mfa/disable", s.internalDisableMFA)
+	// v3.59 WebAuthn / 通行密钥：register/list/delete 需登录态；login 两步匿名可达。
+	mux.HandleFunc("POST /api/v1/auth/webauthn/register/begin", s.webauthnRegisterBegin)
+	mux.HandleFunc("POST /api/v1/auth/webauthn/register/finish", s.webauthnRegisterFinish)
+	mux.HandleFunc("POST /api/v1/auth/webauthn/login/begin", s.webauthnLoginBegin)
+	mux.HandleFunc("POST /api/v1/auth/webauthn/login/finish", s.webauthnLoginFinish)
+	mux.HandleFunc("GET /api/v1/auth/webauthn/credentials", s.webauthnListCredentials)
+	mux.HandleFunc("POST /api/v1/auth/webauthn/credentials/{id}/delete", s.webauthnDeleteCredential)
 	mux.HandleFunc("GET /api/v1/auth/login-nets", s.loginNetsMine)
 	mux.HandleFunc("GET /api/v1/auth/sessions", s.sessionsList)
 	mux.HandleFunc("POST /api/v1/auth/sessions/{sid}/revoke", s.revokeSession)

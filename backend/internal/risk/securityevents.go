@@ -58,6 +58,10 @@ var securityEventActions = map[string]bool{
 	// 两步验证（管理员动作，target 口径）。
 	"auth.mfa.admin_disable": false,
 	"admin.mfa.disable":      false,
+	// v3.59 通行密钥：绑定与移除发生在本人账号上，登录是本人动作。
+	"auth.webauthn.register": true,
+	"auth.webauthn.login":    true,
+	"auth.webauthn.delete":   true,
 	// 会话与凭证。
 	"auth.session.revoke": true,
 	"auth.token.revoke":   true,

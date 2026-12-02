@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { post, auth, homeFor } from '../api/client'
 import type { User } from '../api/client'
+import { loginWithPasskey, passkeySupported } from '../api/webauthn'
 import { useApp } from '../context'
 import { Notice } from '../components/ui'
 import KycModal from '../components/KycModal'
@@ -119,6 +120,24 @@ export default function Login() {
       } else {
         toast('操作失败', (e as Error).message, 'error')
       }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // v3.59 通行密钥登录：绑定过 passkey 的账号可免输口令（私钥不出设备，
+  // 防实时钓鱼）。绑定操作在「账户中心 → 账户安全」。
+  async function submitPasskey() {
+    if (phone.length < 11) {
+      toast('请先填写手机号', '通行密钥按账号下发质询，需要你的注册手机号', 'error')
+      return
+    }
+    setBusy(true)
+    try {
+      const data = await loginWithPasskey(phone)
+      await finish(data.token, data.user)
+    } catch (e) {
+      toast('通行密钥登录失败', (e as Error).message, 'error')
     } finally {
       setBusy(false)
     }
@@ -401,6 +420,11 @@ export default function Login() {
               <button className="btn btn-primary btn-block" onClick={submit} disabled={busy}>
                 {busy ? '处理中…' : tab === 'login' ? '登录' : '注册并完成实名'}
               </button>
+              {tab === 'login' && passkeySupported() && (
+                <button className="btn btn-block mt-8" onClick={submitPasskey} disabled={busy}>
+                  使用通行密钥登录
+                </button>
+              )}
               {closingOpen && tab === 'login' && (
                 <div className="mt-16">
                   <Notice>

@@ -189,7 +189,10 @@ func publicPath(r *http.Request) bool {
 			"/api/v1/auth/account-close/code", "/api/v1/auth/account-close/cancel",
 			// v3.52 登录锁定的自助提前解锁：被锁用户正是没有登录态的一群人，
 			// 申领与确认两步同样匿名可达（三因子自证身份）。
-			"/api/v1/auth/guard/unlock/request", "/api/v1/auth/guard/unlock/confirm":
+			"/api/v1/auth/guard/unlock/request", "/api/v1/auth/guard/unlock/confirm",
+			// v3.59 通行密钥登录的两步：用户此刻没有 token（正是要拿它换登录态），
+			// 匿名可达；finish 侧校验断言签名与质询绑定，不依赖前置登录态。
+			"/api/v1/auth/webauthn/login/begin", "/api/v1/auth/webauthn/login/finish":
 			return true
 		}
 	}

@@ -4583,6 +4583,154 @@ def main():
             check("v3.58 单条删除未读通知生效（删除权不区分已读）", code == 200
                   and d.get("data", {}).get("deleted") is True, f"code={code}")
 
+    # ---------------- v3.59 WebAuthn / 通行密钥（协议形状与错误路径） ----------------
+    print("\n  -- v3.59 WebAuthn 通行密钥 --")
+
+    # 手写最小 CBOR（与服务端受限解码器同构）：足够构造 attestationObject。
+    def c59_text(s):
+        return bytes([0x60 | len(s)]) + s.encode()
+
+    def c59_bytes(b):
+        if len(b) < 24:
+            return bytes([0x40 | len(b)]) + b
+        return bytes([0x58, len(b)]) + b
+
+    def c59_int(v):
+        if v >= 0:
+            return bytes([v]) if v < 24 else bytes([0x18, v])
+        n = -1 - v
+        return bytes([0x20 | n]) if n < 24 else bytes([0x38, n])
+
+    def c59_map(entries):
+        out = bytes([0xA0 | len(entries)])
+        for k, v in entries:
+            out += c59_text(k) if isinstance(k, str) else c59_int(k)
+            out += v
+        return out
+
+    def c59_b64(b):
+        return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+    # P-256 生成元（合法曲线点）：冒烟无密码学库，注册路径只要求公钥
+    # 落在曲线上（服务端不验注册签名），用生成元坐标即可走通注册。
+    G59X = bytes.fromhex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296")
+    G59Y = bytes.fromhex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+
+    def c59_attestation(fmt="none", x=G59X, y=G59Y):
+        cred_id = b"\x11" * 32
+        cose = c59_map([(1, c59_int(2)), (3, c59_int(-7)), (-1, c59_int(1)),
+                        (-2, c59_bytes(x)), (-3, c59_bytes(y))])
+        ad = hashlib.sha256(b"localhost").digest() + bytes([0x45]) + struct.pack(">I", 0) \
+            + b"\x00" * 16 + struct.pack(">H", len(cred_id)) + cred_id + cose
+        obj = c59_map([("fmt", c59_text(fmt)), ("attStmt", bytes([0xA0])),
+                       ("authData", c59_bytes(ad))])
+        return obj, cred_id
+
+    def c59_client_data(typ, challenge, origin="http://localhost:5173"):
+        return c59_b64(json.dumps({"type": typ, "challenge": challenge,
+                                   "origin": origin}).encode())
+
+    code, _ = call("POST", "/api/v1/auth/webauthn/register/begin")
+    check("v3.59 匿名注册 begin 401", code == 401, f"code={code}")
+
+    # 可重复运行：清掉 demo 账号上的存量凭证（同一 credential_id 幂等不重复计数）。
+    code, d = call("GET", "/api/v1/auth/webauthn/credentials", token=demo_token)
+    for old in (d.get("data") or {}).get("items") or []:
+        call("POST", f"/api/v1/auth/webauthn/credentials/{old['id']}/delete", token=demo_token)
+
+    code, d = call("POST", "/api/v1/auth/webauthn/register/begin", token=demo_token)
+    ch59 = d.get("data") or {}
+    check("v3.59 登录态 begin 下发质询（含 user_handle/rp_id）",
+          code == 200 and ch59.get("challenge_id") and ch59.get("challenge")
+          and ch59.get("user_handle") and ch59.get("rp_id") == "localhost"
+          and ch59.get("origin") == "http://localhost:5173", f"code={code}")
+
+    # 合法 attestation（fmt=none + 曲线点公钥）走通注册。
+    att59, cred59 = c59_attestation()
+    body59 = {
+        "challenge_id": ch59.get("challenge_id"),
+        "credential_id": c59_b64(cred59),
+        "client_data_json": c59_client_data("webauthn.create", ch59.get("challenge")),
+        "attestation_object": c59_b64(att59),
+        "name": "冒烟模拟钥匙",
+    }
+    code, d = call("POST", "/api/v1/auth/webauthn/register/finish", body59, token=demo_token)
+    wa_cred59 = ((d.get("data") or {}).get("credential") or {}).get("id")
+    check("v3.59 合法 attestation 注册成功（201）", code == 201 and bool(wa_cred59),
+          f"code={code} msg={d.get('message')}")
+
+    # 注册质询一次性：同一请求重放 → 401。
+    code, d = call("POST", "/api/v1/auth/webauthn/register/finish", body59, token=demo_token)
+    check("v3.59 注册质询重放 401（取出即作废）", code == 401, f"code={code}")
+
+    # 非曲线点公钥在注册阶段被拒（fail-closed，脏凭证不入库）。
+    code, d = call("POST", "/api/v1/auth/webauthn/register/begin", token=demo_token)
+    ch59b = d.get("data") or {}
+    att_bad, cred_bad = c59_attestation(x=b"\x00" * 32, y=b"\x00" * 32)
+    code, d = call("POST", "/api/v1/auth/webauthn/register/finish", {
+        "challenge_id": ch59b.get("challenge_id"), "credential_id": c59_b64(cred_bad),
+        "client_data_json": c59_client_data("webauthn.create", ch59b.get("challenge")),
+        "attestation_object": c59_b64(att_bad),
+    }, token=demo_token)
+    check("v3.59 非曲线点公钥注册被拒", code == 401, f"code={code}")
+
+    # origin 不匹配（钓鱼站域名）fail-closed。
+    code, d = call("POST", "/api/v1/auth/webauthn/register/begin", token=demo_token)
+    ch59c = d.get("data") or {}
+    att59c, cred59c = c59_attestation()
+    code, d = call("POST", "/api/v1/auth/webauthn/register/finish", {
+        "challenge_id": ch59c.get("challenge_id"), "credential_id": c59_b64(cred59c),
+        "client_data_json": c59_client_data("webauthn.create", ch59c.get("challenge"),
+                                            origin="https://evil.example"),
+        "attestation_object": c59_b64(att59c),
+    }, token=demo_token)
+    check("v3.59 origin 不匹配（钓鱼站）401", code == 401, f"code={code}")
+
+    # 登录质询：不存在的账号也拿到质询但凭证列表为空（防探测口径）。
+    code, d = call("POST", "/api/v1/auth/webauthn/login/begin", {"phone": "19900000000"})
+    lp59 = d.get("data") or {}
+    check("v3.59 不存在账号也下发质询且凭证列表为空（防探测）",
+          code == 200 and bool(lp59.get("challenge_id"))
+          and not lp59.get("allow_credentials"), f"code={code}")
+
+    # demo 已绑定一把：登录质询的 allow_credentials 恰好一把。
+    code, d = call("POST", "/api/v1/auth/webauthn/login/begin", {"phone": "13900000001"})
+    ld59 = d.get("data") or {}
+    check("v3.59 已绑定账号的登录质询含凭证列表",
+          code == 200 and len(ld59.get("allow_credentials") or []) == 1,
+          f"code={code} allow={ld59.get('allow_credentials')}")
+
+    # 编造质询 ID 的登录 finish → 401；真质询 + 乱签名 → 401（签名验证失败）。
+    code, d = call("POST", "/api/v1/auth/webauthn/login/finish", {
+        "phone": "13900000001", "challenge_id": "wach_fake",
+        "credential_id": c59_b64(cred59), "client_data_json": "",
+        "authenticator_data": "", "signature": "",
+    })
+    check("v3.59 编造登录质询 401", code == 401, f"code={code}")
+    ad59 = hashlib.sha256(b"localhost").digest() + bytes([0x01]) + struct.pack(">I", 1)
+    code, d = call("POST", "/api/v1/auth/webauthn/login/finish", {
+        "phone": "13900000001", "challenge_id": ld59.get("challenge_id"),
+        "credential_id": c59_b64(cred59),
+        "client_data_json": c59_client_data("webauthn.get", ld59.get("challenge")),
+        "authenticator_data": c59_b64(ad59), "signature": c59_b64(b"\xa2" * 70),
+    })
+    check("v3.59 乱签名登录断言 401（签名验证失败）", code == 401, f"code={code}")
+
+    # 凭证管理：匿名 401；列表含刚绑定的；删除不存在 404；本人删除生效并清理。
+    code, _ = call("GET", "/api/v1/auth/webauthn/credentials")
+    check("v3.59 匿名凭证列表 401", code == 401, f"code={code}")
+    code, d = call("GET", "/api/v1/auth/webauthn/credentials", token=demo_token)
+    total59 = (d.get("data") or {}).get("total")
+    check("v3.59 凭证列表包含刚绑定的钥匙", code == 200 and total59 == 1, f"total={total59}")
+    code, d = call("POST", "/api/v1/auth/webauthn/credentials/wa_nope/delete", token=demo_token)
+    check("v3.59 删除不存在凭证 404", code == 404, f"code={code}")
+    code, d = call("POST", f"/api/v1/auth/webauthn/credentials/{wa_cred59}/delete", token=demo_token)
+    check("v3.59 本人删除凭证生效", code == 200 and (d.get("data") or {}).get("deleted") is True,
+          f"code={code}")
+    code, d = call("GET", "/api/v1/auth/webauthn/credentials", token=demo_token)
+    check("v3.59 删除后列表清空", code == 200 and (d.get("data") or {}).get("total") == 0,
+          f"total={(d.get('data') or {}).get('total')}")
+
     # ---------------- v3.42 幂等键归档 ----------------
     print("\n  -- v3.42 幂等键归档 --")
 

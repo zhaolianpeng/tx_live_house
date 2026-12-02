@@ -44,6 +44,22 @@ type User struct {
 
 func (u User) GetID() string { return u.ID }
 
+// WebAuthnCred 是 v3.59 的一条通行密钥凭证（见 user/webauthn.go）：
+// 公钥坐标与签名计数器入库，私钥永远不离开 authenticator——拖库拿不到
+// 任何可用于伪造登录的东西，这是与口令摘要、TOTP 密钥的本质区别。
+type WebAuthnCred struct {
+	ID           string `json:"id"`
+	UserID       string `json:"user_id"`
+	CredentialID string `json:"credential_id"` // base64url（authenticator 侧唯一标识）
+	PubX         string `json:"pub_x"`         // base64url，P-256 x 坐标
+	PubY         string `json:"pub_y"`         // base64url，P-256 y 坐标
+	SignCount    uint32 `json:"sign_count"`    // 最近一次断言的签名计数器（克隆检测）
+	Name         string `json:"name"`
+	CreatedAt    string `json:"created_at"`
+}
+
+func (c WebAuthnCred) GetID() string { return c.ID }
+
 // Public 对外脱敏，实名信息与密码摘要不出用户域。
 func (u User) Public() map[string]any {
 	return map[string]any{
