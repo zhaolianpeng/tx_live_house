@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -110,6 +111,11 @@ func ValidateProductionConfig() error {
 	// 离线篡改后重启生效；强制配钥让 fallback 路径也覆盖完整性校验。
 	if SnapshotHMACKey() == "" {
 		missing = append(missing, "SNAPSHOT_HMAC_KEY")
+	}
+	// v3.63：生产 HTTPS 部署必须启用 HSTS（180 天起）——SSL 剥离攻击的浏览器
+	// 侧防线，由网关随响应下发。守卫直接读 env（gateway 逻辑在网关包，避免循环依赖）。
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("HSTS_MAX_AGE"))); err != nil || n < 15552000 {
+		missing = append(missing, "HSTS_MAX_AGE（生产 HTTPS 部署必须启用，>= 15552000）")
 	}
 	if len(TURNURLs()) == 0 {
 		missing = append(missing, "TURN_URLS/TURN_URL")

@@ -4939,6 +4939,37 @@ def main():
         snap_stop(proc)
     shutil.rmtree(snap_dir, ignore_errors=True)
 
+    # ---------------- v3.63 浏览器安全响应头（网关全站收口） ----------------
+    print("\n  -- v3.63 浏览器安全响应头 --")
+
+    def sec63_headers(path):
+        req = urllib.request.Request(BASE + path)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, {k.lower(): v for k, v in resp.headers.items()}
+        except urllib.error.HTTPError as e:
+            return e.code, {k.lower(): v for k, v in e.headers.items()}
+
+    for path63, label63 in [("/", "静态首页"), ("/api/v1/providers", "API 匿名路径"),
+                            ("/some/spa/route", "SPA 回退"), ("/healthz", "健康检查")]:
+        _, h63 = sec63_headers(path63)
+        ok63 = (h63.get("x-content-type-options") == "nosniff"
+                and h63.get("x-frame-options") == "DENY"
+                and h63.get("referrer-policy") == "strict-origin-when-cross-origin"
+                and "script-src 'self'" in h63.get("content-security-policy", "")
+                and "frame-ancestors 'none'" in h63.get("content-security-policy", "")
+                and "object-src 'none'" in h63.get("content-security-policy", ""))
+        check(f"v3.63 {label63}安全头齐备（nosniff/DENY/CSP/Referrer-Policy）", ok63,
+              f"csp={h63.get('content-security-policy', '')[:60]}…")
+    _, h63 = sec63_headers("/")
+    check("v3.63 Permissions-Policy 关闭高危能力且保留连麦摄像头麦克风",
+          "camera=(self)" in h63.get("permissions-policy", "")
+          and "microphone=(self)" in h63.get("permissions-policy", "")
+          and "geolocation=()" in h63.get("permissions-policy", ""),
+          f"pp={h63.get('permissions-policy', '')[:60]}…")
+    check("v3.63 本地 http 不发 HSTS（生产守卫另行强制）",
+          "strict-transport-security" not in h63)
+
     # ---------------- v3.42 幂等键归档 ----------------
     print("\n  -- v3.42 幂等键归档 --")
 

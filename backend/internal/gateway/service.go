@@ -148,17 +148,21 @@ func findStaticDir() string {
 }
 
 func (s *Service) Register(mux *http.ServeMux) {
-	mux.HandleFunc("GET /healthz", s.health)
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+	// v3.63：内层 mux + secureHeaders 包装——全部路由（静态页/API/健康检查）
+	// 统一获得浏览器安全响应头，新端点不可能漏带头。
+	inner := http.NewServeMux()
+	inner.HandleFunc("GET /healthz", s.health)
+	inner.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		shared.OK(w, r, map[string]any{"ready": true})
 	})
 	// v3.10：user-svc 在改密 / 重置 / 退出所有设备 / 封禁后把新版本推过来，
 	// 让吊销即时生效（不依赖缓存 TTL）。需要内部令牌，外部无法调用。
-	mux.HandleFunc("POST /internal/auth/token-version", s.tokenVersionPush)
+	inner.HandleFunc("POST /internal/auth/token-version", s.tokenVersionPush)
 	// v3.14：user-svc 在精确吊销某台设备后把 sid 推过来，让吊销即时生效。
-	mux.HandleFunc("POST /internal/auth/session-revoked", s.sessionRevokedPush)
-	mux.Handle("/api/", http.HandlerFunc(s.serveAPI))
-	mux.Handle("/", s.static())
+	inner.HandleFunc("POST /internal/auth/session-revoked", s.sessionRevokedPush)
+	inner.Handle("/api/", http.HandlerFunc(s.serveAPI))
+	inner.Handle("/", s.static())
+	mux.Handle("/", s.secureHeaders(inner))
 }
 
 func (s *Service) match(path string) (string, bool) {

@@ -225,6 +225,11 @@ func TestValidateProductionConfig(t *testing.T) {
 		t.Fatalf("production mode accepted unsigned snapshots: %v", err)
 	}
 	t.Setenv("SNAPSHOT_HMAC_KEY", "snap-k7")
+	// v3.63：生产 HTTPS 部署必须启用 HSTS（180 天起，网关随响应下发）。
+	if err := ValidateProductionConfig(); err == nil || !strings.Contains(err.Error(), "HSTS_MAX_AGE") {
+		t.Fatalf("production mode accepted missing HSTS: %v", err)
+	}
+	t.Setenv("HSTS_MAX_AGE", "15552000")
 	if err := ValidateProductionConfig(); err != nil {
 		t.Fatalf("valid production config rejected: %v", err)
 	}
