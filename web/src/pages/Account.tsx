@@ -236,14 +236,14 @@ export default function Account() {
   // 改密 + 退出所有其它设备，这两个入口就在下面两张卡里。
   type LoginNet = { net: string; first_seen_at: string; last_seen_at: string; login_count: number; alerted: boolean }
   const [loginNets, setLoginNets] = useState<LoginNet[] | null>(null)
-  const [netPolicy, setNetPolicy] = useState<{ alert_limit: number; alert_window: string } | null>(null)
+  const [netPolicy, setNetPolicy] = useState<{ alert_limit: number; alert_window: string; retention_days?: number } | null>(null)
 
   const loadLoginNets = useCallback(async () => {
-    const out = await get<{ nets: LoginNet[]; alert_limit: number; alert_window: string }>('/api/v1/auth/login-nets')
+    const out = await get<{ nets: LoginNet[]; alert_limit: number; alert_window: string; retention_days?: number }>('/api/v1/auth/login-nets')
       .catch(() => null)
     if (out) {
       setLoginNets(out.nets || [])
-      setNetPolicy({ alert_limit: out.alert_limit, alert_window: out.alert_window })
+      setNetPolicy({ alert_limit: out.alert_limit, alert_window: out.alert_window, retention_days: out.retention_days })
     }
   }, [])
   useEffect(() => { loadLoginNets() }, [loadLoginNets, tick])
@@ -719,6 +719,7 @@ export default function Account() {
             <div className="tiny dim mt-8">
               同一账号 {netPolicy.alert_window} 内最多收到 {netPolicy.alert_limit} 条新网段提醒（防止通知被刷爆后被你忽略）；
               同一网段重复登录只累计次数，不会重复打扰。
+              {netPolicy.retention_days && <> 网段记录仅保留最近 <strong>{netPolicy.retention_days} 天</strong>（个人信息的最短必要保存期限，到期自动清理）。</>}
             </div>
           )}
         </div>
@@ -746,7 +747,7 @@ export default function Account() {
         )}
       </Card>
 
-      <Card title="登录设备管理" className="mt-16" note="v3.14：可以精确踢掉某一台设备；v3.10 的「退出所有设备」仍是一键兜底（token 版本号吊销全部旧凭证）">
+      <Card title="登录设备管理" className="mt-16" note="v3.14：可以精确踢掉某一台设备；v3.10 的「退出所有设备」仍是一键兜底（token 版本号吊销全部旧凭证）；v3.53：已退出的设备记录仅保留最近 180 天（可配置），在线设备不受影响">
         {devices === null ? (
           <div className="small dim mt-12">加载中…</div>
         ) : devices.length === 0 ? (

@@ -69,10 +69,19 @@ func (s *Service) listAll(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) listMine(w http.ResponseWriter, r *http.Request) {
 	uid, role, _ := shared.Identity(r)
+	// v3.53 保存期限治理：本人读取路径惰性清理已读超期通知。
+	// 管理员视角是运营视图（可见全量），不触发清理；匿名视图同理。
+	if uid != "" && role != "admin" {
+		s.pruneReadNotifications(uid)
+	}
 	items := s.items.Find(func(n shared.Notification) bool {
 		return role == "admin" || n.UserID == uid || uid == ""
 	})
-	shared.OK(w, r, map[string]any{"items": items, "total": len(items)})
+	shared.OK(w, r, map[string]any{
+		"items": items, "total": len(items),
+		// v3.53 口径自描述：已读通知的保存期（管理员/匿名视图同样告知口径）。
+		"retention_days": readRetentionDays(),
+	})
 }
 
 func (s *Service) markRead(w http.ResponseWriter, r *http.Request) {

@@ -1350,6 +1350,37 @@ def main():
     check("v3.52 解锁动作写入本人安全时间线", code == 200
           and "auth.login.unlock_self" in acts, str(acts))
 
+    # ---------------- v3.53 个人数据保存期限治理（retention） ----------------
+    print("\n  -- v3.53 个人数据保存期限治理 --")
+    # 口径自描述：三个自查端点都带与配置一致的 retention_days。
+    code, d = call("GET", "/api/v1/auth/login-nets", token=demo_token)
+    rd = d.get("data", {}).get("retention_days")
+    check("v3.53 网段自查带保存期口径（≥30 天）", code == 200
+          and isinstance(rd, int) and rd >= 30, f"retention_days={rd}")
+    nets_before = len(d.get("data", {}).get("nets", []))
+
+    code, d = call("GET", "/api/v1/auth/sessions", token=demo_token)
+    rd = d.get("data", {}).get("retention_days")
+    check("v3.53 设备自查带保存期口径（≥30 天）", code == 200
+          and isinstance(rd, int) and rd >= 30, f"retention_days={rd}")
+
+    code, d = call("GET", "/api/v1/notifications", token=demo_token)
+    rd = d.get("data", {}).get("retention_days")
+    check("v3.53 通知列表带保存期口径（≥7 天）", code == 200
+          and isinstance(rd, int) and rd >= 7, f"retention_days={rd}")
+
+    # 不误删：保存期内（全部记录都新鲜）读取后本人的网段记录一条不少。
+    code, d = call("GET", "/api/v1/auth/login-nets", token=demo_token)
+    check("v3.53 保存期内读取不误删（幂等）", code == 200
+          and len(d.get("data", {}).get("nets", [])) == nets_before,
+          f"before={nets_before}")
+
+    # 已读通知可正常标记并仍在保存期内可见（未读到保存期不清理）。
+    code, d = call("GET", "/api/v1/notifications", token=demo_token)
+    items = d.get("data", {}).get("items", [])
+    check("v3.53 通知记录在保存期内完整可见", code == 200 and len(items) > 0,
+          f"n={len(items)}")
+
     code, chain3 = call("GET", "/api/v1/risk/audit-verify", token=admin_token)
     check("v1.3 全链路后审计哈希链仍完整", code == 200
           and chain3.get("data", {}).get("valid") is True,

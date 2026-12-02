@@ -196,6 +196,8 @@ func (s *Service) sessionsList(w http.ResponseWriter, r *http.Request) {
 	if tok := shared.BearerToken(r); tok != "" {
 		claims, _ = shared.ParseToken(tok)
 	}
+	// v3.53 保存期限治理：读取前先清掉已吊销且超过保存期的会话行（惰性清理）。
+	s.pruneSessionRows(uid)
 	rows := s.sessionsOf(uid)
 	sort.Slice(rows, func(i, j int) bool {
 		return rows[i].CreatedAt.After(rows[j].CreatedAt)
@@ -215,7 +217,11 @@ func (s *Service) sessionsList(w http.ResponseWriter, r *http.Request) {
 			"current":      row.ID == claims.SID && claims.SID != "",
 		})
 	}
-	shared.OK(w, r, map[string]any{"sessions": out, "total": len(s.sessionsOf(uid))})
+	shared.OK(w, r, map[string]any{
+		"sessions": out, "total": len(s.sessionsOf(uid)),
+		// v3.53 口径自描述：已吊销会话行的保存期。
+		"retention_days": sessionRowRetentionDays(),
+	})
 }
 
 // revokeSession 精确踢掉某一台设备：只动属于本人的会话，且不允许踢当前设备

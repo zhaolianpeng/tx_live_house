@@ -167,6 +167,9 @@ func (s *Service) loginNetsMine(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	all := s.netsOf(uid)
+	// v3.53 保存期限治理：读取前先清掉超过保存期的网段记录（惰性清理）。
+	s.pruneLoginNets(uid)
+	all = s.netsOf(uid)
 	sort.Slice(all, func(i, j int) bool { return all[i].LastSeenAt.After(all[j].LastSeenAt) })
 	if len(all) > loginNetRecentLimit {
 		all = all[:loginNetRecentLimit]
@@ -182,6 +185,8 @@ func (s *Service) loginNetsMine(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	out := loginNetPolicy()
+	// v3.53 口径自描述：保留期与展示说明出自同一配置源。
+	out["retention_days"] = loginNetRetentionDays()
 	out["nets"] = nets
 	shared.OK(w, r, out)
 }
