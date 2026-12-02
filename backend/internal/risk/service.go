@@ -29,6 +29,8 @@ type Service struct {
 	shadow   *shadowAgg
 	// shadowStore 是 v3.18 的 shadow 聚合快照（单行），让灰度统计跨重启连续。
 	shadowStore shared.Storer[shadowSnapshot]
+	// v3.49 内部人操作异常检测：审计流上的滑窗聚合。
+	insider *insiderCounter
 }
 
 func New() *Service {
@@ -40,6 +42,7 @@ func New() *Service {
 		// v3.18：shadow 聚合落库（单行快照），启动时回填，避免重启把灰度窗口清零。
 		shadowStore: shared.NewTable[shadowSnapshot]("moderation_shadow"),
 		shadow:      newShadowAgg(),
+		insider:     newInsiderCounter(),
 	}
 	s.seedRules()
 	s.loadShadow()
@@ -76,6 +79,8 @@ func (s *Service) Register(mux *http.ServeMux) {
 	// v3.2 shadow 命中聚合：各业务服务上报，管理端读取跨服务视图。
 	mux.HandleFunc("POST /internal/moderation/shadow-hit", s.appendShadowHit)
 	mux.HandleFunc("GET /api/v1/risk/moderation/shadow", s.moderationShadow)
+	// v3.49：内部人操作聚合视图（当前滑窗内谁在密集执行什么）。
+	mux.HandleFunc("GET /api/v1/risk/insider", s.listInsider)
 }
 
 // appendAudit 写入 append-only 哈希链，任何管理动作都必须经此留痕。
@@ -91,6 +96,8 @@ func (s *Service) appendAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	shared.Created(w, r, s.writeAudit(in.Actor, in.Action, in.Target, in.Payload))
+	// v3.49：审计入链后检查内部人异常（在 handler 层做，writeAudit 持锁不可重入）。
+	s.checkInsider(r, in.Actor, in.Action, in.Target)
 }
 
 func (s *Service) writeAudit(actor, action, target, payload string) shared.AuditLog {

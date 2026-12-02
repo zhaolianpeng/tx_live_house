@@ -40,6 +40,7 @@ BILLING_BASE = os.environ.get("BILLING_BASE", "http://127.0.0.1:18106")
 # 资金任务队列同样挂在 /internal/* 下，直连 session-svc 端口。
 SESSION_BASE = os.environ.get("SESSION_BASE", "http://127.0.0.1:18103")
 SAFETY_BASE = os.environ.get("SAFETY_BASE", "http://127.0.0.1:18105")
+RISK_BASE = os.environ.get("RISK_BASE", "http://127.0.0.1:18107")
 # 摘要加密状态同样只在内部端点（v3.11），冒烟直连 user-svc。
 USER_BASE = os.environ.get("USER_BASE", "http://127.0.0.1:18101")
 INTERNAL_TOKEN = os.environ.get("INTERNAL_TOKEN", "liveplatform-internal-token")
@@ -1127,6 +1128,55 @@ def main():
     oth48 = [x for x in mine48.get("data", {}).get("items", []) if x.get("reporter_id") not in ("", demo_uid)]
     check("v3.48 工单列表默认收窄到本人", code == 200 and len(oth48) == 0,
           f"total={mine48.get('data', {}).get('total')} leaked={len(oth48)}")
+
+    # ---------------- v3.49 内部人操作异常检测 ----------------
+    print("\n  -- v3.49 内部人操作异常检测 --")
+
+    # 审计流上的滑窗聚合：所有管理动作本来都要过 appendAudit 入链（v1.1 铁律），
+    # 聚合在写入点上做，一行调用方代码都不用改。admin.mfa.disable 阈值 2（高危低容忍），
+    # 用内部令牌直写审计作为压测载荷——各服务的真实审计经同一入口，聚合逻辑完全一致。
+    risk_hdr = {"X-Internal-Token": INTERNAL_TOKEN}
+    code, _ = call_abs(RISK_BASE, "POST", "/internal/audit", {
+        "actor": "usr_admin", "action": "admin.mfa.disable",
+        "target": "usr_demo", "payload": "v3.49 冒烟压测 #1",
+    }, None, risk_hdr)
+    code, _ = call_abs(RISK_BASE, "POST", "/internal/audit", {
+        "actor": "usr_admin", "action": "admin.mfa.disable",
+        "target": "usr_demo", "payload": "v3.49 冒烟压测 #2",
+    }, None, risk_hdr)
+    check("v3.49 内部令牌直写审计（压测载荷入链）", code == 201, f"code={code}")
+
+    code, ins49 = call("GET", "/api/v1/risk/insider", token=admin_token)
+    hit49 = [x for x in ins49.get("data", {}).get("items", [])
+             if x.get("actor") == "usr_admin" and x.get("action") == "admin.mfa.disable"]
+    check("v3.49 聚合视图显示窗口计数（达阈值 2）", code == 200 and len(hit49) == 1
+          and int(hit49[0].get("count") or 0) >= 2,
+          f"items={ins49.get('data', {}).get('items')}")
+
+    code, ev49 = call("GET", "/api/v1/risk/events", token=admin_token)
+    check("v3.49 达阈值产生风控事件（alert 只叫人不处置）", code == 200 and any(
+        e.get("scene") == "insider.anomaly" and e.get("decision") == "alert"
+        for e in ev49.get("data", {}).get("items", [])))
+
+    code, log49 = call("GET", "/api/v1/risk/audit-log?limit=400", token=admin_token)
+    check("v3.49 告警本身入审计链（insider.alert）", code == 200 and any(
+        a.get("action") == "insider.alert" and a.get("target") == "usr_admin"
+        for a in log49.get("data", {}).get("items", [])))
+
+    # 通知除当事人外的全部管理员：查证不能只听当事人一面之词。
+    code, n49 = call("GET", "/api/v1/notifications", token=admin2_token)
+    check("v3.49 其他管理员收到异常告警", code == 200 and any(
+        "内部操作异常告警" in x.get("title", "") for x in n49.get("data", {}).get("items", [])))
+    # notify 的 listMine 对管理员返回全量站内信（运营视角，v3.x 设计）——
+    # 判断「当事人是否收到」必须按收件人 user_id 过滤，不能看信箱里有没有。
+    code, n49b = call("GET", "/api/v1/notifications", token=admin_token)
+    check("v3.49 当事人不收到自我告警（按收件人过滤）", code == 200 and not any(
+        "内部操作异常告警" in x.get("title", "") and x.get("user_id") == "usr_admin"
+        for x in n49b.get("data", {}).get("items", [])))
+
+    # 聚合视图只对管理员开放。
+    code, _ = call("GET", "/api/v1/risk/insider", token=host_token)
+    check("v3.49 普通用户不可见聚合视图", code == 403, f"code={code}")
 
     code, chain3 = call("GET", "/api/v1/risk/audit-verify", token=admin_token)
     check("v1.3 全链路后审计哈希链仍完整", code == 200

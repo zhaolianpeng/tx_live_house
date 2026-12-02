@@ -325,6 +325,8 @@ function Patrol({ tick, toast }: { tick: number; toast: ToastFn }) {
 
       <ModerationCard toast={toast} />
 
+      <InsiderCard toast={toast} />
+
       <LoginGuardCard toast={toast} />
 
       <ResealCard toast={toast} />
@@ -800,6 +802,42 @@ export function Compliance() {
         </div>
       </Card>
     </>
+  )
+}
+
+/**
+ * v3.49 内部人操作异常检测：审计流上的滑窗聚合视图（谁在窗口内密集执行什么）。
+ * 触发阈值时 risk 会写 insider.alert 审计、RiskEvent 并通知除当事人外的管理员——
+ * 这里展示的是实时聚合，帮助管理员自查与互相监督。
+ */
+function InsiderCard({ toast }: { toast: ToastFn }) {
+  const [items, setItems] = useState<any[]>([])
+
+  function load() {
+    get<any>('/api/v1/risk/insider')
+      .then((d) => setItems(d.items || []))
+      .catch(() => setItems([]))
+  }
+  useEffect(load, [])
+
+  return (
+    <Card title="内部操作异常（当前 1 小时窗口）"
+      note="证据调阅 / 申诉复核 / 工单处置 / 停用他人 MFA 等动作按管理员滑窗计数；达阈值自动告警其余管理员并写审计——只叫人，不自动处置">
+      {items.length === 0 ? (
+        <Empty text="窗口内无密集操作记录" />
+      ) : (
+        <div className="table-wrap"><table>
+          <thead><tr><th>管理员</th><th>动作</th><th>窗口计数</th><th>阈值</th></tr></thead>
+          <tbody>{items.map((x, i) => (
+            <tr key={i}>
+              <td className="mono tiny">{x.actor}</td>
+              <td className="mono tiny">{x.action}</td>
+              <td><Badge text={String(x.count)} tone={x.count >= x.limit ? 'badge-danger' : 'badge-info'} /></td>
+              <td className="tiny dim">{x.limit} / 小时</td>
+            </tr>
+          ))}</tbody></table></div>
+      )}
+    </Card>
   )
 }
 
