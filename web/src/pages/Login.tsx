@@ -21,6 +21,10 @@ export default function Login() {
   // 单输入框同时接受 6 位动态码与恢复码（长度/连字符自动区分），少一个选择就少一次犹豫。
   const [mfaTicket, setMfaTicket] = useState('')
   const [mfaCode, setMfaCode] = useState('')
+  // v3.43 MFA 死锁兜底：恢复码用尽 / 验证器丢失时，凭手机验证码重置恢复码。
+  const [mfaRecOpen, setMfaRecOpen] = useState(false)
+  const [mfaRecCode, setMfaRecCode] = useState('')
+  const [mfaRecCodes, setMfaRecCodes] = useState<string[]>([])
 
   // 「获取验证码」按钮的倒计时（服务端另有 60s 冷却与 5 次/日限额，前端只是提示）。
   useEffect(() => {
@@ -124,6 +128,38 @@ export default function Login() {
     }
   }
 
+  // v3.43：MFA 死锁兜底——恢复码用尽 / 验证器设备丢失时的自助恢复。
+  // 文案明确「旧恢复码全部作废、mock 通道不代表真实短信」与安全权衡。
+  async function sendMFARecCode() {
+    try {
+      const out = await post<{ sent: boolean; retry_after?: number }>('/api/v1/auth/mfa/recovery-request', { phone })
+      if (out.retry_after) {
+        setCooldown(out.retry_after)
+        toast('稍后再试', `同一手机号 ${out.retry_after} 秒后可重新获取验证码`, 'error')
+      } else {
+        setCooldown(60)
+        toast('验证码已发送', '5 分钟内有效；若账号未开启两步验证，此码不会被受理')
+      }
+    } catch (e) {
+      toast('发送失败', (e as Error).message, 'error')
+    }
+  }
+
+  async function submitMFARec() {
+    setBusy(true)
+    try {
+      const out = await post<{ reset: boolean; recovery_codes: string[]; next_step: string }>(
+        '/api/v1/auth/mfa/recovery-confirm', { phone, code: mfaRecCode })
+      setMfaRecCodes(out.recovery_codes || [])
+      setMfaRecCode('')
+      toast('恢复码已重置', '旧恢复码已全部作废；请立即离线保存新码')
+    } catch (e) {
+      toast('恢复失败', (e as Error).message, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   function closeKyc() {
     setKycOpen(false)
     const u = auth.user()
@@ -185,6 +221,48 @@ export default function Login() {
                 onClick={() => { setMfaTicket(''); setMfaCode('') }}>
                 返回重新输入口令
               </button>
+              {mfaRecCodes.length === 0 && (
+                <button className="btn btn-block mt-8" onClick={() => setMfaRecOpen(!mfaRecOpen)}>
+                  {mfaRecOpen ? '收起恢复面板' : '恢复码用尽 / 验证器丢失？'}
+                </button>
+              )}
+              {mfaRecOpen && mfaRecCodes.length === 0 && (
+                <div className="mt-8">
+                  <Notice>
+                    凭<strong>本账号注册手机号</strong>的短信验证码重置恢复码。旧恢复码将<strong>全部作废</strong>；
+                    重置会立即通知本人并写入审计。短信强度低于验证器——恢复成功后请尽快重新绑定验证器。
+                  </Notice>
+                  <div className="field mt-16">
+                    <label>注册手机号</label>
+                    <input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="11 位手机号" />
+                  </div>
+                  <div className="field">
+                    <label>短信验证码</label>
+                    <div className="row">
+                      <input value={mfaRecCode} onChange={(e) => setMfaRecCode(e.target.value)}
+                        placeholder="6 位验证码" style={{ flex: 1 }} inputMode="numeric" />
+                      <button className="btn btn-sm" disabled={cooldown > 0 || phone.length < 11} onClick={sendMFARecCode}>
+                        {cooldown > 0 ? `${cooldown}s 后重发` : '获取验证码'}
+                      </button>
+                    </div>
+                  </div>
+                  <button className="btn btn-primary btn-block" onClick={submitMFARec}
+                    disabled={busy || !mfaRecCode || phone.length < 11}>
+                    {busy ? '处理中…' : '重置恢复码'}
+                  </button>
+                </div>
+              )}
+              {mfaRecCodes.length > 0 && (
+                <div className="mt-8">
+                  <Notice>
+                    <strong>新恢复码只显示这一次</strong>，请立即离线保存（截图不算离线）。
+                    旧恢复码已全部作废。用任意一枚新码完成上方登录后，请尽快重新绑定验证器。
+                  </Notice>
+                  <div className="mono" style={{ lineHeight: 2, marginTop: 8 }}>
+                    {mfaRecCodes.map((c) => <div key={c}>{c}</div>)}
+                  </div>
+                </div>
+              )}
               <div className="tiny dim mt-8">
                 验证会话 5 分钟内有效，且同一枚动态码只能用一次（防止截获后重放）。
                 连续输错 5 次会与口令错误共用同一份计数并临时锁定——这也是为什么错码不能当"再试一次"。

@@ -180,7 +180,10 @@ func publicPath(r *http.Request) bool {
 			// v3.8：忘记密码的两步必须匿名可达（用户正是因为没有登录态才要重置）。
 			"/api/v1/auth/password-reset/request", "/api/v1/auth/password-reset/confirm",
 			// v3.12：第二因子校验必须匿名可达——此时用户手里只有 ticket，还没有 token。
-			"/api/v1/auth/mfa/verify":
+			"/api/v1/auth/mfa/verify",
+			// v3.43：MFA 死锁兜底同理匿名可达——恢复码用尽 + 设备丢失的用户
+			// 连登录都做不到，正是没有登录态的一群人。
+			"/api/v1/auth/mfa/recovery-request", "/api/v1/auth/mfa/recovery-confirm":
 			return true
 		}
 	}

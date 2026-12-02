@@ -2207,6 +2207,69 @@ def main():
     code, d = call("GET", "/api/v1/auth/mfa")
     check("未登录读两步验证状态被拒绝（401）", code == 401, f"code={code}")
 
+    # ---------------- v3.43 MFA 死锁兜底（恢复码用尽 / 设备丢失的自助恢复） ----------------
+    print("\n  -- v3.43 MFA 死锁兜底 --")
+
+    # 未注册号申领：恒 200（存在性不可探测），且不会真的投递。
+    unk43 = "138" + "75931777"
+    code, d = call("POST", "/api/v1/auth/mfa/recovery-request", {"phone": unk43})
+    check("v3.43 未注册号申领恢复码同样 sent=true", code == 200
+          and d.get("data", {}).get("sent") is True, f"code={code}")
+    check("v3.43 未注册号不会真的投递验证码", last_sms_code(unk43, timeout=1.0) == "")
+
+    # 注册一个开启两步验证的账号，走完整的恢复流程。
+    mfa43_phone = "138" + "75931688"
+    code, d = call("POST", "/api/v1/auth/register",
+                   {"phone": mfa43_phone, "password": "TwoFac@42Qm", "nickname": "死锁兜底"})
+    check("v3.43 死锁兜底账号注册", code == 201, f"code={code}")
+    code, d = call("POST", "/api/v1/auth/login", {"phone": mfa43_phone, "password": "TwoFac@42Qm"})
+    mfa43_tok = d.get("data", {}).get("token", "")
+    code, d = call("POST", "/api/v1/auth/mfa/setup", {}, token=mfa43_tok)
+    secret43 = d.get("data", {}).get("secret", "")
+    code, d = call("POST", "/api/v1/auth/mfa/enable", {"code": totp_code(secret43)}, token=mfa43_tok)
+    old_codes = d.get("data", {}).get("recovery_codes", [])
+    check("v3.43 死锁兜底账号开启两步验证", code == 200 and len(old_codes) == 10,
+          f"code={code} codes={len(old_codes)}")
+
+    # MFA 开启中的账号申领：验证码从本地日志取到。
+    code, d = call("POST", "/api/v1/auth/mfa/recovery-request", {"phone": mfa43_phone})
+    check("v3.43 MFA 开启账号申领恢复验证码", code == 200
+          and d.get("data", {}).get("sent") is True, f"code={code}")
+    sms43 = last_sms_code(mfa43_phone, scene="mfa_recovery")
+    check("v3.43 恢复验证码可从本地日志取到", len(sms43) == 6 and sms43.isdigit(), f"code={sms43 or '∅'}")
+
+    # 正确验证码 → 重置恢复码（新码一次性返回）。
+    code, d = call("POST", "/api/v1/auth/mfa/recovery-confirm", {"phone": mfa43_phone, "code": sms43})
+    rec43 = d.get("data", {})
+    new_codes43 = rec43.get("recovery_codes", [])
+    check("v3.43 正确验证码重置恢复码（新码一次性返回）", code == 200 and rec43.get("reset") is True
+          and len(new_codes43) == 10, f"code={code} new_codes={len(new_codes43)}")
+
+    # 旧恢复码全部失效；新恢复码可登录（死锁解除）。
+    code, d = call("POST", "/api/v1/auth/login", {"phone": mfa43_phone, "password": "TwoFac@42Qm"})
+    ticket43 = d.get("data", {}).get("ticket", "")
+    code, d = call("POST", "/api/v1/auth/mfa/verify", {"ticket": ticket43, "recovery_code": old_codes[0]})
+    check("v3.43 重置后旧恢复码失效", code == 401, f"code={code}")
+    code, d = call("POST", "/api/v1/auth/login", {"phone": mfa43_phone, "password": "TwoFac@42Qm"})
+    ticket43 = d.get("data", {}).get("ticket", "")
+    code, d = call("POST", "/api/v1/auth/mfa/verify", {"ticket": ticket43, "recovery_code": new_codes43[0]})
+    check("v3.43 新恢复码可登录（死锁解除）", code == 200, f"code={code} {d.get('message')}")
+
+    # 未开启两步验证的账号：即使验证码正确也统一模糊 401（安全配置不可探测）。
+    no_mfa43 = "138" + "75931699"
+    code, d = call("POST", "/api/v1/auth/register",
+                   {"phone": no_mfa43, "password": "Plain@42Qm", "nickname": "未开两步"})
+    _ = d
+    code, d = call("POST", "/api/v1/auth/mfa/recovery-request", {"phone": no_mfa43})
+    sms_no43 = last_sms_code(no_mfa43, scene="mfa_recovery")
+    code, d = call("POST", "/api/v1/auth/mfa/recovery-confirm", {"phone": no_mfa43, "code": sms_no43})
+    check("v3.43 未开两步验证的账号统一 401（不泄露安全配置）",
+          code == 401 and "验证码无效" in (d.get("message") or ""), f"code={code}")
+
+    # 管理员兜底端点：未登录 / 非管理员都到不了业务逻辑（网关 401，管理员角色才放行）。
+    code, d = call("POST", "/api/v1/admin/users/usr_x/mfa-disable", {"reason": "smoke"})
+    check("v3.43 未登录不可调用 MFA 兜底停用", code in (401, 403), f"code={code}")
+
     # ---------------- v3.13 异地登录告警（新网段登录） ----------------
     print("\n  -- v3.13 异地登录告警（通知本人，而不是只有改密才发信）--")
     # v3.9 的网段告警面向运营（「有没有人在批量撞库」），这一段面向用户本人

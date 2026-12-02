@@ -37,6 +37,8 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/admin/login-guard/unlock", s.unlockLoginGuard)
 	// v3.15 摘要重封批处理：把 plain/stale 主动收敛为当前活跃密钥（转发 user-svc）。
 	mux.HandleFunc("POST /api/v1/admin/password-reseal", s.resealPasswords)
+	// v3.43 管理员兜底：恢复码用尽 + 设备丢失的用户，核实身份后停用 MFA。
+	mux.HandleFunc("POST /api/v1/admin/users/{id}/mfa-disable", s.disableUserMFA)
 	// v3.16 重封进度观测：三个维度（口令 / 已绑定 MFA / 未确认绑定）的计数
 	// 与 old_key_removable。运营在控制台就能看到「现在能不能删旧钥匙」，
 	// 不用登录服务器去读内部端点。

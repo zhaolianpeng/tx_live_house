@@ -115,7 +115,7 @@ func (s *Service) requestPasswordReset(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 		code = newSMSCode()
-		applyNewCode(v, phone, code, now, ttl)
+		applyNewCode(v, phone, code, now, ttl, resetScene)
 		return nil
 	}
 	_, ok, err := s.codes.Mutate(id, apply)
@@ -165,13 +165,13 @@ func resetCooldown(v *smsCode, now time.Time, cooldown time.Duration, daily int)
 	return 0
 }
 
-func applyNewCode(v *smsCode, phone, code string, now time.Time, ttl time.Duration) {
+func applyNewCode(v *smsCode, phone, code string, now time.Time, ttl time.Duration, scene string) {
 	if v.DayStart.IsZero() || now.Sub(v.DayStart) >= 24*time.Hour {
 		v.DayStart, v.DayCount = now, 0
 	}
 	v.DayCount++
 	v.PhoneMask = shared.MaskPhone(phone)
-	v.Scene = resetScene
+	v.Scene = scene
 	v.CodeHash = smsCodeHash(v.ID, code)
 	v.Attempts = 0
 	v.SentAt = now

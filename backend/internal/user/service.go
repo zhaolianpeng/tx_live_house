@@ -149,6 +149,11 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/auth/mfa/verify", s.verifyMFA)
 	mux.HandleFunc("POST /api/v1/auth/mfa/disable", s.disableMFA)
 	mux.HandleFunc("GET /api/v1/auth/mfa", s.mfaStatus)
+	// v3.43 MFA 死锁兜底：恢复码用尽 + 设备丢失时凭手机验证码重置恢复码
+	//（verify 同理必须匿名可达——用户此刻没有登录态）；管理员兜底走内部端点。
+	mux.HandleFunc("POST /api/v1/auth/mfa/recovery-request", s.requestMFARecovery)
+	mux.HandleFunc("POST /api/v1/auth/mfa/recovery-confirm", s.confirmMFARecovery)
+	mux.HandleFunc("POST /internal/mfa/disable", s.internalDisableMFA)
 	mux.HandleFunc("GET /api/v1/auth/login-nets", s.loginNetsMine)
 	mux.HandleFunc("GET /api/v1/auth/sessions", s.sessionsList)
 	mux.HandleFunc("POST /api/v1/auth/sessions/{sid}/revoke", s.revokeSession)
