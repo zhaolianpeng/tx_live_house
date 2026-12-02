@@ -47,11 +47,27 @@ function Dashboard({ tick, toast }: { tick: number; toast: ToastFn }) {
   const [d, setD] = useState<any>(null)
   const [health, setHealth] = useState<any[]>([])
   const [chain, setChain] = useState<any>(null)
+  // v3.61 审计链锚点：跨服务对账状态（防整链重写）+ 手动锚定。
+  const [anchor, setAnchor] = useState<any>(null)
+  const [anchoring, setAnchoring] = useState(false)
+  const loadAnchor = () => get<any>('/api/v1/risk/audit-anchor/verify').then((a) => setAnchor(a)).catch(() => {})
   useEffect(() => {
     get<any>('/api/v1/admin/dashboard').then(setD).catch((e) => toast('看板加载失败', (e as Error).message, 'error'))
     get<any>('/healthz').then((h) => setHealth(h.services || [])).catch(() => {})
     get<any>('/api/v1/risk/audit-verify').then(setChain).catch(() => {})
+    loadAnchor()
   }, [tick])
+
+  async function anchorNow() {
+    setAnchoring(true)
+    try {
+      const out = await post<any>('/api/v1/risk/audit-anchor', {})
+      toast('锚点已生成', `链尾 seq=${out.anchor?.seq} 已锚定到 notify 独立存储`, 'ok')
+      await loadAnchor()
+    } catch (e) {
+      toast('锚定失败', (e as Error).message, 'error')
+    } finally { setAnchoring(false) }
+  }
 
   if (!d) return <Card title=""><Empty text="正在聚合各域数据…" /></Card>
   const s = d.sessions || {}, safe = d.safety || {}, b = d.billing || {}
@@ -112,6 +128,24 @@ function Dashboard({ tick, toast }: { tick: number; toast: ToastFn }) {
             </table>
           </div>
         )}
+        <div className="row mt-16">
+          <div className="small muted" style={{ flex: 1, lineHeight: 1.9 }}>
+            <strong>跨服务对账（v3.61）</strong>：链尾定期锚定到 notify 服务的独立存储——重写整条哈希链
+            （重算全部哈希）可以通过上面的链内校验，但无法同时对账两个服务的存储。
+            {anchor && (
+              <>{' '}当前状态：
+                <Badge text={anchor.status === 'match' ? `对账通过 · 锚点 seq=${anchor.anchor?.seq}`
+                  : anchor.status === 'no_anchor' ? '尚无锚点'
+                  : '对账失败：疑似整链重写'}
+                  tone={anchor.status === 'match' ? 'badge-ok' : anchor.status === 'no_anchor' ? 'badge-warn' : 'badge-danger'} />
+              </>
+            )}
+          </div>
+          <button className="btn" disabled={anchoring} onClick={anchorNow}>
+            {anchoring ? '锚定中…' : '立即锚定链尾'}
+          </button>
+        </div>
+        {anchor?.message && <div className="tiny dim mt-8">{anchor.message}</div>}
       </Card>
     </>
   )

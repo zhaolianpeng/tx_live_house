@@ -17,6 +17,9 @@ type Service struct {
 	// v3.30 用户触达：逐渠道投递台账与用户渠道偏好。
 	deliveries  shared.Storer[shared.NotificationDelivery]
 	preferences shared.Storer[shared.NotificationPreference]
+	// v3.61 审计链锚点库：与 risk 的审计链**物理分离**的 checkpoint 存储，
+	// 供链重写检测（见 anchor.go）。
+	anchors shared.Storer[shared.AuditAnchor]
 }
 
 func New() *Service {
@@ -25,6 +28,7 @@ func New() *Service {
 		alerts:      shared.NewTable[shared.Alert]("alerts"),
 		deliveries:  shared.NewTable[shared.NotificationDelivery]("notification_deliveries"),
 		preferences: shared.NewTable[shared.NotificationPreference]("notification_preferences"),
+		anchors:     shared.NewTable[shared.AuditAnchor]("audit_anchors"),
 	}
 }
 
@@ -43,6 +47,10 @@ func (s *Service) Register(mux *http.ServeMux) {
 	// v3.29 统一告警出口：台账 + best-effort webhook。
 	mux.HandleFunc("POST /internal/alerts", s.createAlert)
 	mux.HandleFunc("GET /internal/alerts", s.listAlerts)
+	// v3.61 审计链锚点：risk 推送的链尾 checkpoint 独立存储（防整链重写）。
+	mux.HandleFunc("POST /internal/audit-anchor", s.createAnchor)
+	mux.HandleFunc("GET /internal/audit-anchor/latest", s.latestAnchor)
+	mux.HandleFunc("GET /internal/audit-anchor/list", s.listAnchors)
 }
 
 func (s *Service) create(w http.ResponseWriter, r *http.Request) {

@@ -1,8 +1,19 @@
 package shared
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 func Now() string { return time.Now().Format(time.RFC3339) }
+
+// OrNow 空值兜底为当前时间（锚点等跨服务字段的可选时间戳统一口径）。
+func OrNow(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return Now()
+	}
+	return s
+}
 
 // ---------------- 用户域 ----------------
 
@@ -664,6 +675,21 @@ type AuditLog struct {
 }
 
 func (a AuditLog) GetID() string { return a.ID }
+
+// AuditAnchor 是 v3.61 的审计链锚点（checkpoint）：risk 服务定期把链尾
+// (seq, hash) 推送到 notify 服务的独立存储——哈希链只能证明「链内自洽」，
+// 持有数据库写权限的内部人可以重写整条链并重算全部哈希让 verify 依然通过；
+// 锚点落在另一个服务的表里，重写整链必须同时改两个服务的存储，且
+// notify 侧对「同 seq 不同 hash」直接拒绝（防覆盖），对账时立即检出。
+type AuditAnchor struct {
+	ID        string `json:"id"`
+	Service   string `json:"service"` // 锚点来源服务（当前只有 risk）
+	Seq       int64  `json:"seq"`
+	Hash      string `json:"hash"`
+	CreatedAt string `json:"created_at"`
+}
+
+func (a AuditAnchor) GetID() string { return a.ID }
 
 type RiskEvent struct {
 	ID        string `json:"id"`

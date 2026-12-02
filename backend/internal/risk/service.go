@@ -46,6 +46,8 @@ func New() *Service {
 	}
 	s.seedRules()
 	s.loadShadow()
+	// v3.61：定时把链尾锚定到 notify 独立存储（防整链重写；间隔可配，<=0 关闭）。
+	s.startAnchorLoop()
 	return s
 }
 
@@ -83,6 +85,9 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/risk/moderation/shadow", s.moderationShadow)
 	// v3.49：内部人操作聚合视图（当前滑窗内谁在密集执行什么）。
 	mux.HandleFunc("GET /api/v1/risk/insider", s.listInsider)
+	// v3.61 审计链锚定：手动锚定（管理员）与跨服务对账（管理员）。
+	mux.HandleFunc("POST /api/v1/risk/audit-anchor", s.anchorHandler)
+	mux.HandleFunc("GET /api/v1/risk/audit-anchor/verify", s.anchorVerify)
 }
 
 // appendAudit 写入 append-only 哈希链，任何管理动作都必须经此留痕。

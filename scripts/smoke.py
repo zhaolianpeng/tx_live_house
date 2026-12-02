@@ -4814,6 +4814,46 @@ def main():
     check("v3.60 冻结幂等（重复冻结 already=true）", code == 200
           and d.get("data", {}).get("already") is True, f"code={code}")
 
+    # ---------------- v3.61 审计链锚定（防整链重写的跨服务对账） ----------------
+    print("\n  -- v3.61 审计链锚定 --")
+
+    # 匿名/非管理员不可锚定、不可对账（网关先拦未登录 401，带身份非 admin 才 403）。
+    code, _ = call("POST", "/api/v1/risk/audit-anchor")
+    check("v3.61 匿名锚定被拒（401/403）", code in (401, 403), f"code={code}")
+    code, _ = call("GET", "/api/v1/risk/audit-anchor/verify")
+    check("v3.61 匿名对账被拒（401/403）", code in (401, 403), f"code={code}")
+
+    # 管理员手动锚定：锚点对准锚定前的链尾，锚定动作本身入链。
+    code, tail61 = call("GET", "/api/v1/risk/audit-verify", token=admin_token)
+    head61 = tail61.get("data", {}).get("checked", 0)
+    code, d = call("POST", "/api/v1/risk/audit-anchor", token=admin_token)
+    anc61 = d.get("data", {}).get("anchor") or {}
+    check("v3.61 管理员手动锚定成功（锚点对准链尾）", code == 200
+          and anc61.get("seq") == head61, f"code={code} anchor_seq={anc61.get('seq')} 链长={head61}")
+    code, d = call("GET", "/api/v1/risk/audit-verify", token=admin_token)
+    check("v3.61 锚定动作本身写入审计链", code == 200
+          and d.get("data", {}).get("checked") == head61 + 1, f"checked={d.get('data', {}).get('checked')}")
+
+    # 对账 match：锚点 seq 的哈希与本地链一致（链头已前进是常态）。
+    code, d = call("GET", "/api/v1/risk/audit-anchor/verify", token=admin_token)
+    check("v3.61 跨服务对账 match", code == 200
+          and d.get("data", {}).get("status") == "match", f"status={d.get('data', {}).get('status')}")
+
+    # notify 侧锚点库直连（带内网令牌）：同 seq 不同 hash 拒绝覆盖（防销毁证据）。
+    code, d = call_abs(NOTIFY_BASE, "GET", "/internal/audit-anchor/latest?service=risk",
+                       extra_headers={"X-Internal-Token": INTERNAL_TOKEN})
+    latest61 = d.get("data", {}).get("anchor") or {}
+    check("v3.61 notify 独立锚点库持有最新锚点", code == 200 and latest61.get("seq"), f"seq={latest61.get('seq')}")
+    code, d = call_abs(NOTIFY_BASE, "POST", "/internal/audit-anchor",
+                       {"service": "risk", "seq": latest61.get("seq"),
+                        "hash": "forged" + "0" * 60, "created_at": ""},
+                       extra_headers={"X-Internal-Token": INTERNAL_TOKEN})
+    check("v3.61 同 seq 不同 hash 锚点被拒绝覆盖（409）", code == 409, f"code={code}")
+    code, d = call_abs(NOTIFY_BASE, "GET", "/internal/audit-anchor/latest?service=risk",
+                       extra_headers={"X-Internal-Token": INTERNAL_TOKEN})
+    kept61 = (d.get("data", {}).get("anchor") or {}).get("hash", "")
+    check("v3.61 冲突后原锚点原封不动", kept61 == latest61.get("hash"), f"hash={kept61[:16]}…")
+
     # ---------------- v3.42 幂等键归档 ----------------
     print("\n  -- v3.42 幂等键归档 --")
 
