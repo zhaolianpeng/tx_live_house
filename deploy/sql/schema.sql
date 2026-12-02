@@ -664,7 +664,52 @@ CREATE TABLE IF NOT EXISTS idem_keys (
   closed_at   DATETIME(3) DEFAULT NULL COMMENT '完成时间；处理中超时以它判定是否可接管',
   KEY idx_user (user_id, created_at),
   KEY idx_closed (state, closed_at)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='v3.1 写接口幂等键；同键重试回放首次响应，不重复产生资金动作';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='v3.1 写接口幂等键；同键重试回放首次响应，不重复产生资金动作。清理策略见 v3.42 归档表';
+
+-- v3.42 幂等键归档：done 且 closed_at 早于保留期（IDEM_RETENTION_HOURS，默认 72h）
+-- 的键由 session-svc 归档器移入本表，**剥离 body**（审计价值在键/归属/方法/路径/
+-- 状态/时间，不在响应快照；256KB blob 长期滞留只会放大敏感数据泄露面）。
+-- 归档执行幂等：同主键已存在则只删活跃侧。容量告警阈值 IDEM_CAPACITY_ALERT（默认 10000）。
+CREATE TABLE IF NOT EXISTS idem_keys_archive (
+  id          VARCHAR(64) NOT NULL PRIMARY KEY COMMENT '与活跃表主键一致',
+  user_id     VARCHAR(64) NOT NULL,
+  `key`       VARCHAR(128) NOT NULL,
+  method      VARCHAR(8) NOT NULL,
+  path        VARCHAR(255) NOT NULL,
+  state       VARCHAR(16) NOT NULL,
+  status      INT NOT NULL DEFAULT 0,
+  created_at  DATETIME(3) NOT NULL,
+  closed_at   DATETIME(3) DEFAULT NULL,
+  KEY idx_user (user_id, closed_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='v3.42 幂等键归档（剥离响应体）；无 body 字段是有意的数据最小化';
+
+-- v3.13 统一告警台账（v3.40 补 DDL）：所有服务的 FireAlert 落到 notify-svc 本表。
+CREATE TABLE IF NOT EXISTS alerts (
+  id          VARCHAR(64) NOT NULL PRIMARY KEY COMMENT 'alrt_<随机>',
+  severity    VARCHAR(16) NOT NULL COMMENT 'warning / critical',
+  source      VARCHAR(32) NOT NULL COMMENT '来源服务',
+  kind        VARCHAR(64) NOT NULL COMMENT '告警种类，如 capture_job_dead / idem_capacity',
+  title       VARCHAR(255) NOT NULL,
+  body        TEXT COMMENT '告警正文（不含敏感数据）',
+  ref_id      VARCHAR(64) DEFAULT NULL COMMENT '关联对象（任务号/批次号等）',
+  created_at  DATETIME(3) NOT NULL,
+  delivered   TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否已外推到值班通道',
+  delivered_at DATETIME(3) DEFAULT NULL,
+  KEY idx_sev_time (severity, created_at),
+  KEY idx_kind (kind)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='v3.13 告警台账；外推失败仍留台账，人工可见';
+
+-- v3.18 内容审核影子模式聚合快照（v3.40 补 DDL）：risk-svc 聚合单行落库，
+-- 重启不归零；刻意不逐条落库（命中量十万级会把库撑成日志表）。
+CREATE TABLE IF NOT EXISTS moderation_shadow (
+  id          VARCHAR(32) NOT NULL PRIMARY KEY COMMENT '聚合快照固定主键 latest',
+  total       BIGINT NOT NULL DEFAULT 0 COMMENT '累计 shadow 命中量',
+  by_keyword  JSON DEFAULT NULL COMMENT '按关键词聚合（不含原文）',
+  by_scene    JSON DEFAULT NULL COMMENT '按场景聚合',
+  by_source   JSON DEFAULT NULL COMMENT '按来源聚合',
+  recent      JSON DEFAULT NULL COMMENT '最近指纹（≤50 条，不含原文）',
+  updated_at  DATETIME(3) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='v3.18 影子审核聚合快照；指纹可回溯到会话消息但不存原文';
 
 -- v3.35 预授权适配层：只存机构 token 与末四位，绝不落卡号 / CVV。
 CREATE TABLE IF NOT EXISTS payment_methods (

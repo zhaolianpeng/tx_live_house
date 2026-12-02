@@ -242,3 +242,85 @@ func TestIdempotencyConcurrentSameKeyExecutesOnce(t *testing.T) {
 			atomic.LoadInt32(&created), atomic.LoadInt32(&conflict))
 	}
 }
+
+// ---------------------------------------------------------------------------
+// v3.42 幂等键归档：超期 done 键移入归档表（剥离响应体），in_progress 不动。
+// ---------------------------------------------------------------------------
+
+func idemPutDone(t *testing.T, i *Idempotency, id string, closedAt string, body string) {
+	t.Helper()
+	tbl := i.store
+	_, created := tbl.Create(IdemRecord{
+		ID: id, UserID: "usr_u", Key: "k-" + id, Method: http.MethodPost, Path: "/api/v1/x",
+		State: idemStateDone, Status: http.StatusOK, Body: []byte(body),
+		CreatedAt: closedAt, ClosedAt: closedAt,
+	})
+	if !created {
+		t.Fatalf("种子记录 %s 创建失败", id)
+	}
+}
+
+func TestIdemArchiveClosedMovesExpiredAndStripsBody(t *testing.T) {
+	i, _ := newIdemHarness(t)
+	old := time.Now().Add(-96 * time.Hour).Format(time.RFC3339)
+	fresh := time.Now().Add(-1 * time.Hour).Format(time.RFC3339)
+	idemPutDone(t, i, "idem_old", old, `{"a":1}`)
+	idemPutDone(t, i, "idem_fresh", fresh, `{"b":2}`)
+	_, created := i.store.Create(IdemRecord{
+		ID: "idem_run", UserID: "usr_u", Key: "k-run", Method: http.MethodPost, Path: "/api/v1/x",
+		State: idemStateRunning, CreatedAt: old,
+	})
+	if !created {
+		t.Fatal("in_progress 种子创建失败")
+	}
+
+	got := i.ArchiveClosed(time.Now().Add(-72 * time.Hour))
+	if got != 1 {
+		t.Fatalf("应只归档 1 条超期 done 键，实际 %d", got)
+	}
+	if _, ok := i.store.Get("idem_old"); ok {
+		t.Fatal("归档后活跃表必须删除该记录")
+	}
+	arc, ok := i.archive.Get("idem_old")
+	if !ok {
+		t.Fatal("归档表应有该记录")
+	}
+	if len(arc.Body) != 0 {
+		t.Fatalf("归档必须剥离响应体，实际 %d 字节", len(arc.Body))
+	}
+	if arc.UserID != "usr_u" || arc.State != "done" || arc.Status != http.StatusOK || arc.ClosedAt != old {
+		t.Fatalf("归档应保留审计面（键/归属/状态/时间）：%+v", arc)
+	}
+	// 未超期与 in_progress 不动。
+	if _, ok := i.store.Get("idem_fresh"); !ok {
+		t.Fatal("未超期键不得归档")
+	}
+	if _, ok := i.store.Get("idem_run"); !ok {
+		t.Fatal("in_progress 不得归档（可能仍被接管）")
+	}
+
+	// 归档幂等：重复执行不再产生第二份，只保证活跃侧已清。
+	if got := i.ArchiveClosed(time.Now().Add(-72 * time.Hour)); got != 0 {
+		t.Fatalf("重复归档应为 0，实际 %d", got)
+	}
+	if _, ok := i.archive.Get("idem_old"); !ok {
+		t.Fatal("已归档记录不得被覆盖或删除")
+	}
+}
+
+func TestIdemStatsAndRetentionDefaults(t *testing.T) {
+	i, _ := newIdemHarness(t)
+	idemPutDone(t, i, "idem_s1", time.Now().Format(time.RFC3339), `{}`)
+	active, archived := i.IdemStats()
+	if active != 1 || archived != 0 {
+		t.Fatalf("快照不符：active=%d archived=%d", active, archived)
+	}
+	if IdemRetention() != 72*time.Hour || IdemCapacityAlert() != 10000 {
+		t.Fatalf("默认保留期/阈值不符：%v/%d", IdemRetention(), IdemCapacityAlert())
+	}
+	t.Setenv("IDEM_RETENTION_HOURS", "24")
+	t.Setenv("IDEM_CAPACITY_ALERT", "50")
+	if IdemRetention() != 24*time.Hour || IdemCapacityAlert() != 50 {
+		t.Fatalf("环境变量覆盖无效：%v/%d", IdemRetention(), IdemCapacityAlert())
+	}
+}

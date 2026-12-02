@@ -114,6 +114,8 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/invitations/{id}/cancel", s.cancelInvitation)
 	// v3.39：预授权请款失败的邀请，用户可复用已绑定支付方式一键重试。
 	mux.HandleFunc("POST /api/v1/invitations/{id}/retry", s.retryInvitation)
+	// v3.42 幂等键归档：保留期、归档进度与容量水位（内网可观测）。
+	mux.HandleFunc("GET /internal/idem/status", s.idemStatus)
 
 	// v1.4 / P0：呼叫状态机、定时补偿、知情同意、课前资料与服务小结。
 	mux.HandleFunc("GET /api/v1/consents/policy", s.consentPolicy)

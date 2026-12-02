@@ -3816,6 +3816,21 @@ def main():
     check("v3.41 快照不泄露密钥本身", "liveplatform-dev-pay-secret" not in body41
           and "secret" not in json.dumps(pay41.get("key_ids") or []), body41[:160])
 
+    # ---------------- v3.42 幂等键归档 ----------------
+    print("\n  -- v3.42 幂等键归档 --")
+
+    # 内网状态端点：无令牌 403；默认快照含保留期与归档进度。
+    code, _ = call_abs(SESSION_BASE, "GET", "/internal/idem/status")
+    check("v3.42 幂等归档状态不对公网开放", code == 403, f"code={code}")
+    code, is42 = call_abs(SESSION_BASE, "GET", "/internal/idem/status",
+                          extra_headers={"X-Internal-Token": INTERNAL_TOKEN})
+    isd42 = is42.get("data") or {}
+    check("v3.42 归档快照含保留期与容量水位", code == 200
+          and isd42.get("retention_hours") == 72 and isd42.get("capacity_alert") == 10000
+          and isinstance(isd42.get("active"), int) and isd42.get("archived") == 0, str(isd42)[:200])
+    check("v3.42 归档说明不保留响应体", "剥离响应体" in (isd42.get("archived_note") or ""),
+          str(isd42.get("archived_note"))[:120])
+
     # ---------------- v2.6 收口：v2.2 动作之后审计链仍完整 ----------------
     code, chain_tail = call("GET", "/api/v1/risk/audit-verify", token=admin_token)
     check("全链路收口后审计哈希链仍完整", code == 200

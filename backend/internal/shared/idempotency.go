@@ -62,10 +62,15 @@ func (r IdemRecord) GetID() string { return r.ID }
 // Idempotency 是把幂等语义套在 handler 外面的薄封装。
 type Idempotency struct {
 	store Storer[IdemRecord]
+	// v3.42 归档表：done 且超过保留期的幂等键移入此处（剥离响应体）。
+	archive Storer[IdemRecord]
 }
 
 func NewIdempotency(store Storer[IdemRecord]) *Idempotency {
-	return &Idempotency{store: store}
+	return &Idempotency{
+		store:   store,
+		archive: NewTable[IdemRecord]("idem_keys_archive"),
+	}
 }
 
 // IdempotencyKey 取客户端幂等键；空表示本次请求不参与幂等。
@@ -215,4 +220,56 @@ func DecodeIdemRecord(raw []byte) (IdemRecord, error) {
 	var rec IdemRecord
 	err := json.Unmarshal(raw, &rec)
 	return rec, err
+}
+
+// ---------------------------------------------------------------------------
+// v3.42 幂等键归档与容量告警
+//
+// 幂等记录一旦 done 就永久堆积：每条含 ≤256KB 的响应体 blob，活跃表只增
+// 不减，生产环境是真实的容量/成本风险。归档两难：
+//   直接删 → 失去「这个键何时被谁用过、结果状态如何」的审计能力；
+//   原样搬 → 容量没省下来，256KB blob 长期滞留反而放大敏感数据泄露面。
+// 取中道：归档剥离响应体，保留键、归属、方法、路径、状态与时间——足以
+// 审计与排障，且不含用户业务数据快照。
+// ---------------------------------------------------------------------------
+
+// IdemRetention 是 done 幂等键在活跃表的保留期（之后归档）。
+func IdemRetention() time.Duration {
+	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("IDEM_RETENTION_HOURS"))); err == nil && v > 0 {
+		return time.Duration(v) * time.Hour
+	}
+	return 72 * time.Hour
+}
+
+// IdemCapacityAlert 是活跃表容量告警阈值（记录数）。
+func IdemCapacityAlert() int {
+	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("IDEM_CAPACITY_ALERT"))); err == nil && v > 0 {
+		return v
+	}
+	return 10000
+}
+
+// ArchiveClosed 把 done 且关闭时间早于 cutoff 的幂等键移入归档表，
+// 返回归档条数。in_progress 不归档（可能仍被接管）；已归档过的键
+// （主键相同）只删活跃侧，不重复入库——重复执行幂等。
+func (i *Idempotency) ArchiveClosed(cutoff time.Time) (archived int) {
+	cutoffStr := cutoff.Format(time.RFC3339)
+	for _, rec := range i.store.Find(func(v IdemRecord) bool {
+		return v.State == idemStateDone && v.ClosedAt != "" && v.ClosedAt < cutoffStr
+	}) {
+		_, created := i.archive.Create(IdemRecord{
+			ID: rec.ID, UserID: rec.UserID, Key: rec.Key, Method: rec.Method, Path: rec.Path,
+			State: rec.State, Status: rec.Status, CreatedAt: rec.CreatedAt, ClosedAt: rec.ClosedAt,
+		})
+		if created {
+			archived++
+		}
+		i.store.Delete(rec.ID)
+	}
+	return archived
+}
+
+// IdemStats 是容量观测快照：活跃表条数与归档表条数。
+func (i *Idempotency) IdemStats() (active, archived int) {
+	return len(i.store.List()), len(i.archive.List())
 }
