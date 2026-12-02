@@ -1,0 +1,296 @@
+package risk
+
+import (
+	"fmt"
+	"net/http"
+	"sort"
+	"sync"
+	"time"
+
+	"liveplatform/internal/shared"
+)
+
+type BlacklistEntry struct {
+	ID        string `json:"id"`
+	UserID    string `json:"user_id"`
+	Reason    string `json:"reason"`
+	CreatedAt string `json:"created_at"`
+}
+
+func (b BlacklistEntry) GetID() string { return b.ID }
+
+type Service struct {
+	events   shared.Storer[shared.RiskEvent]
+	audits   shared.Storer[shared.AuditLog]
+	rules    shared.Storer[shared.RiskRule]
+	blocked  shared.Storer[BlacklistEntry]
+	mu       sync.Mutex
+	lastHash string
+	shadow   *shadowAgg
+	// shadowStore 是 v3.18 的 shadow 聚合快照（单行），让灰度统计跨重启连续。
+	shadowStore shared.Storer[shadowSnapshot]
+}
+
+func New() *Service {
+	s := &Service{
+		events:  shared.NewTable[shared.RiskEvent]("risk_events"),
+		audits:  shared.NewTable[shared.AuditLog]("audit_log"),
+		rules:   shared.NewTable[shared.RiskRule]("risk_rules"),
+		blocked: shared.NewTable[BlacklistEntry]("blacklist"),
+		// v3.18：shadow 聚合落库（单行快照），启动时回填，避免重启把灰度窗口清零。
+		shadowStore: shared.NewTable[shadowSnapshot]("moderation_shadow"),
+		shadow:      newShadowAgg(),
+	}
+	s.seedRules()
+	s.loadShadow()
+	return s
+}
+
+func (s *Service) seedRules() {
+	if s.rules.Count() > 0 {
+		return
+	}
+	defaults := []shared.RiskRule{
+		{ID: "rule_kyc", Name: "实名与成年人准入", Scene: "session.create", Threshold: 0, Action: "deny", Enabled: true},
+		{ID: "rule_blacklist", Name: "黑名单拦截", Scene: "session.create", Threshold: 0, Action: "deny", Enabled: true},
+		{ID: "rule_frequency", Name: "10 分钟内发起次数", Scene: "session.create", Threshold: 8, Action: "deny", Enabled: true},
+		{ID: "rule_single_amount", Name: "单笔订单上限（分）", Scene: "order.create", Threshold: 50000, Action: "deny", Enabled: true},
+		{ID: "rule_daily_amount", Name: "单日累计消费上限（分）", Scene: "order.create", Threshold: 200000, Action: "deny", Enabled: true},
+		{ID: "rule_safety", Name: "内容违规联动升级", Scene: "safety.violation", Threshold: 1, Action: "ban", Enabled: true},
+	}
+	for _, r := range defaults {
+		s.rules.Put(r)
+	}
+}
+
+func (s *Service) Register(mux *http.ServeMux) {
+	mux.HandleFunc("POST /internal/audit", s.appendAudit)
+	mux.HandleFunc("GET /api/v1/risk/audit-log", s.listAudit)
+	mux.HandleFunc("GET /api/v1/risk/audit-verify", s.verifyAudit)
+	mux.HandleFunc("POST /api/v1/risk/evaluate", s.evaluate)
+	mux.HandleFunc("GET /api/v1/risk/rules", s.listRules)
+	mux.HandleFunc("GET /api/v1/risk/events", s.listEvents)
+	mux.HandleFunc("GET /api/v1/risk/blacklist", s.listBlacklist)
+	mux.HandleFunc("POST /api/v1/risk/blacklist", s.addBlacklist)
+	mux.HandleFunc("POST /internal/risk/violation", s.violation)
+	// v3.2 shadow 命中聚合：各业务服务上报，管理端读取跨服务视图。
+	mux.HandleFunc("POST /internal/moderation/shadow-hit", s.appendShadowHit)
+	mux.HandleFunc("GET /api/v1/risk/moderation/shadow", s.moderationShadow)
+}
+
+// appendAudit 写入 append-only 哈希链，任何管理动作都必须经此留痕。
+func (s *Service) appendAudit(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Actor   string `json:"actor"`
+		Action  string `json:"action"`
+		Target  string `json:"target"`
+		Payload string `json:"payload"`
+	}
+	if err := shared.Decode(r, &in); err != nil {
+		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	shared.Created(w, r, s.writeAudit(in.Actor, in.Action, in.Target, in.Payload))
+}
+
+func (s *Service) writeAudit(actor, action, target, payload string) shared.AuditLog {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev := s.lastHash
+	seq := int64(s.audits.Count()) + 1
+	if prev == "" && seq > 1 {
+		// 服务重启后从持久化数据恢复链头。
+		var head shared.AuditLog
+		for _, l := range s.audits.List() {
+			if l.Seq >= head.Seq {
+				head = l
+			}
+		}
+		prev = head.Hash
+	}
+	created := shared.Now()
+	raw := fmt.Sprintf("%s|%s|%s|%s|%s", actor, action, target, payload, created)
+	entry := shared.AuditLog{
+		ID: shared.NewID("aud"), Seq: seq, Actor: actor, Action: action, Target: target,
+		Payload: payload, PrevHash: prev, Hash: shared.HashChain(prev, raw), CreatedAt: created,
+	}
+	s.audits.Put(entry)
+	s.lastHash = entry.Hash
+	return entry
+}
+
+func (s *Service) listAudit(w http.ResponseWriter, r *http.Request) {
+	items := s.audits.List()
+	shared.OK(w, r, map[string]any{"items": items, "total": len(items)})
+}
+
+// verifyAudit 重算整条哈希链，用于证明审计日志未被篡改或删除。
+func (s *Service) verifyAudit(w http.ResponseWriter, r *http.Request) {
+	logs := s.audits.List()
+	sort.Slice(logs, func(i, j int) bool { return logs[i].Seq < logs[j].Seq })
+	checked := 0
+	for i, l := range logs {
+		expectPrev := ""
+		if i > 0 {
+			expectPrev = logs[i-1].Hash
+		}
+		raw := fmt.Sprintf("%s|%s|%s|%s|%s", l.Actor, l.Action, l.Target, l.Payload, l.CreatedAt)
+		if l.Seq != int64(i+1) || l.PrevHash != expectPrev || l.Hash != shared.HashChain(expectPrev, raw) {
+			shared.OK(w, r, map[string]any{
+				"valid": false, "checked": checked, "broken_at": l.ID, "broken_seq": l.Seq,
+				"message": "审计链校验失败：存在断点或被篡改记录",
+			})
+			return
+		}
+		checked++
+	}
+	head := ""
+	if len(logs) > 0 {
+		head = logs[len(logs)-1].Hash
+	}
+	shared.OK(w, r, map[string]any{
+		"valid": true, "checked": checked, "head_hash": head, "message": "审计链完整",
+	})
+}
+
+func (s *Service) listRules(w http.ResponseWriter, r *http.Request) {
+	items := s.rules.List()
+	shared.OK(w, r, map[string]any{"items": items, "total": len(items)})
+}
+
+func (s *Service) listEvents(w http.ResponseWriter, r *http.Request) {
+	items := s.events.List()
+	shared.OK(w, r, map[string]any{"items": items, "total": len(items)})
+}
+
+func (s *Service) listBlacklist(w http.ResponseWriter, r *http.Request) {
+	items := s.blocked.List()
+	shared.OK(w, r, map[string]any{"items": items, "total": len(items)})
+}
+
+func (s *Service) addBlacklist(w http.ResponseWriter, r *http.Request) {
+	_, role, _ := shared.Identity(r)
+	if role != "admin" && !shared.IsInternal(r) {
+		shared.Fail(w, r, http.StatusForbidden, "需要管理员权限")
+		return
+	}
+	var in struct {
+		UserID string `json:"user_id"`
+		Reason string `json:"reason"`
+	}
+	if err := shared.Decode(r, &in); err != nil {
+		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	e := BlacklistEntry{ID: shared.NewID("blk"), UserID: in.UserID, Reason: in.Reason, CreatedAt: shared.Now()}
+	s.blocked.Put(e)
+	s.writeAudit("system", "risk.blacklist.add", in.UserID, in.Reason)
+	shared.Created(w, r, e)
+}
+
+// violation 由 safety-svc 在确认违规后调用，联动账号风险升级。
+func (s *Service) violation(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		UserID    string `json:"user_id"`
+		CaseID    string `json:"case_id"`
+		Category  string `json:"category"`
+		SessionID string `json:"session_id"`
+	}
+	if err := shared.Decode(r, &in); err != nil {
+		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	e := shared.RiskEvent{
+		ID: shared.NewID("rev"), UserID: in.UserID, Scene: "safety.violation", Score: 95,
+		Decision: "deny", Reason: fmt.Sprintf("内容违规 %s / case=%s", in.Category, in.CaseID), CreatedAt: shared.Now(),
+	}
+	s.events.Put(e)
+	shared.OK(w, r, map[string]any{"event": e, "action": "risk_upgraded"})
+}
+
+// evaluate 是建会话/下单前的前置风控闸门。
+func (s *Service) evaluate(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		UserID    string `json:"user_id"`
+		Scene     string `json:"scene"`
+		AmountFen int    `json:"amount_fen"`
+	}
+	if err := shared.Decode(r, &in); err != nil {
+		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	if in.Scene == "" {
+		in.Scene = "session.create"
+	}
+	reasons := []string{}
+	score := 0
+	decision := "allow"
+
+	deny := func(reason string, points int) {
+		reasons = append(reasons, reason)
+		score += points
+		decision = "deny"
+	}
+
+	for _, b := range s.blocked.List() {
+		if b.UserID == in.UserID {
+			deny("账号处于黑名单："+b.Reason, 100)
+		}
+	}
+
+	var u map[string]any
+	if err := shared.Get(r.Context(), "user", "/api/v1/users/"+in.UserID, &u); err != nil {
+		deny("无法核验账号实名状态", 60)
+	} else {
+		if u["status"] != "active" {
+			deny("账号状态异常或已封禁", 100)
+		}
+		if u["adult"] != true {
+			deny("未完成实名认证或非成年人", 100)
+		}
+		if u["kyc_status"] != "verified" {
+			deny("实名认证未通过", 100)
+		}
+	}
+
+	cutoff := time.Now().Add(-10 * time.Minute)
+	recent := 0
+	for _, e := range s.events.List() {
+		if e.UserID == in.UserID && e.Scene == in.Scene {
+			if t, err := time.Parse(time.RFC3339, e.CreatedAt); err == nil && t.After(cutoff) {
+				recent++
+			}
+		}
+	}
+	if recent >= 8 {
+		deny("短时间内发起次数过多", 50)
+	}
+	if in.AmountFen > 50000 {
+		deny("单笔金额超过消费保护上限", 40)
+	}
+
+	e := shared.RiskEvent{
+		ID: shared.NewID("rev"), UserID: in.UserID, Scene: in.Scene, Score: score,
+		Decision: decision, Reason: joinReasons(reasons), CreatedAt: shared.Now(),
+	}
+	s.events.Put(e)
+	if decision == "deny" {
+		shared.Fail(w, r, http.StatusForbidden, joinReasons(reasons))
+		return
+	}
+	shared.OK(w, r, map[string]any{"decision": decision, "score": score, "reasons": reasons, "event_id": e.ID})
+}
+
+func joinReasons(rs []string) string {
+	if len(rs) == 0 {
+		return "规则校验通过"
+	}
+	out := ""
+	for i, v := range rs {
+		if i > 0 {
+			out += "; "
+		}
+		out += v
+	}
+	return out
+}

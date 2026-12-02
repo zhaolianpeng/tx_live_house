@@ -1,0 +1,297 @@
+package user
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"fmt"
+	"log"
+	"math/big"
+	"net/http"
+	"strings"
+	"time"
+
+	"liveplatform/internal/shared"
+)
+
+// v3.8 忘记密码重置：短信验证码通道。
+//
+// 它同时解决限制清单里的两个缺口：
+//   ① 忘记密码没有重置流程（此前只有「知道旧口令」的主动改密）；
+//   ② 被恶意锁定（有人故意用错口令把别人的号锁住）的合法用户没有恢复通道。
+//
+// 设计边界（刻意为之）：
+//   - 申领接口**恒返回 200**，账号不存在也走同一条路径（同样建记录、同样跑
+//     冷却与日限额计算），否则「这个号能不能收到验证码」就是账号存在性探针；
+//     短信投递走异步，响应耗时也不因账号是否存在而不同。
+//   - 验证码只存 HMAC 校验值，不存明文；单条码 5 次校验机会，达上限即作废
+//     （6 位码只有 10^6 种，没有次数限制的 5 分钟窗口就够枚举）。
+//   - 重置成功即清零登录守卫（v3.4）——这是「被恶意锁定」的正规恢复通道。
+//   - 新口令同样过 v3.6 五类弱口令检查；校验失败不消耗验证码（可重试）。
+//   - 重置写审计 + 给本人发站内信（账户被接管时用户能第一时间发现）。
+
+const resetScene = "reset_password"
+
+// smsCode 是一条验证码记录：以 (手机号, 场景) 派生主键，同一号同一场景只保留最新一条。
+type smsCode struct {
+	ID        string    `json:"id"`
+	PhoneMask string    `json:"phone_mask"`
+	Scene     string    `json:"scene"`
+	CodeHash  string    `json:"code_hash,omitempty"` // HMAC 校验值；空 = 无有效码
+	Attempts  int       `json:"attempts"`
+	SentAt    time.Time `json:"sent_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+	UsedAt    time.Time `json:"used_at,omitempty"`
+	DayStart  time.Time `json:"day_start"`
+	DayCount  int       `json:"day_count"`
+}
+
+func (c smsCode) GetID() string { return c.ID }
+
+// 可在测试中替换：投递函数与派发方式。
+// 生产走异步派发（响应耗时与账号是否存在无关）；测试改成同步执行便于断言。
+var (
+	smsSend     = shared.SendSMS
+	smsDispatch = func(f func()) { go f() }
+	nowForReset = time.Now
+)
+
+func smsCodeID(phone, scene string) string {
+	sum := sha256.Sum256([]byte("sms-code|" + scene + "|" + phone))
+	return "vc_" + hex.EncodeToString(sum[:8])
+}
+
+// smsCodeHash 绑定 SMS_SECRET：拖库者没有密钥就无法离线比对验证码。
+func smsCodeHash(id, code string) string {
+	secret := shared.SMSSecret()
+	if secret == "" {
+		secret = shared.JWTSecret() // 未单独配置时回退，密钥轮换即旧码全部失效
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(id + "|" + code))
+	return hex.EncodeToString(mac.Sum(nil)[:16])
+}
+
+func newSMSCode() string {
+	max := big.NewInt(1000000)
+	n, err := rand.Int(rand.Reader, max)
+	if err != nil {
+		return fmt.Sprintf("%06d", time.Now().UnixNano()%1000000)
+	}
+	return fmt.Sprintf("%06d", n.Int64())
+}
+
+// requestPasswordReset 申领验证码。恒 200（账号存在性不可探测）。
+func (s *Service) requestPasswordReset(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Phone string `json:"phone"`
+	}
+	if err := shared.Decode(r, &in); err != nil {
+		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	phone := strings.TrimSpace(in.Phone)
+	if len(phone) < 11 {
+		shared.Fail(w, r, http.StatusBadRequest, "手机号格式不符合要求")
+		return
+	}
+	now := nowForReset()
+	id := smsCodeID(phone, resetScene)
+	ttl := shared.SMSCodeTTL()
+	cooldown := shared.SMSResendCooldown()
+	daily := shared.SMSDailyLimit()
+
+	var retryAfter time.Duration
+	var code string
+	// Mutate → Create → Mutate：与登录守卫同构，并发首申不会丢计数。
+	// 新建的空记录 DayStart 为零值，resetCooldown 判为「新窗口」直接放行，
+	// 因此两条路径走的是同一段应用逻辑。
+	apply := func(v *smsCode) error {
+		retryAfter = resetCooldown(v, now, cooldown, daily)
+		if retryAfter > 0 {
+			return nil
+		}
+		code = newSMSCode()
+		applyNewCode(v, phone, code, now, ttl)
+		return nil
+	}
+	_, ok, err := s.codes.Mutate(id, apply)
+	if err != nil {
+		shared.Fail(w, r, http.StatusInternalServerError, "验证码发送失败，请稍后重试")
+		return
+	}
+	if !ok {
+		// Create 是幂等创建（按主键不存在则插入、存在则原样返回），无 error 返回。
+		s.codes.Create(smsCode{ID: id, Scene: resetScene})
+		if _, ok2, err2 := s.codes.Mutate(id, apply); err2 != nil || !ok2 {
+			retryAfter = cooldown
+		}
+	}
+
+	// 只有账号存在才真正投递（不向未注册号码发短信），但响应与记录对所有号码一致。
+	exists := s.findByPhone(phone)
+	if retryAfter <= 0 && exists != nil {
+		sent := code
+		smsDispatch(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), shared.SMSTimeout()+2*time.Second)
+			defer cancel()
+			if err := smsSend(ctx, phone, sent, resetScene); err != nil {
+				log.Printf("[user] sms send failed phone=%s scene=%s: %v", shared.MaskPhone(phone), resetScene, err)
+			}
+		})
+	}
+
+	out := map[string]any{"sent": true, "ttl_seconds": int(ttl.Seconds())}
+	if retryAfter > 0 {
+		out["retry_after"] = int(retryAfter.Seconds()) + 1
+	}
+	shared.OK(w, r, out)
+}
+
+// resetCooldown 计算还需等待多久才能重发；0 表示可以发。
+func resetCooldown(v *smsCode, now time.Time, cooldown time.Duration, daily int) time.Duration {
+	if v.DayStart.IsZero() || now.Sub(v.DayStart) >= 24*time.Hour {
+		return 0 // 新窗口，计数重置（在 applyNewCode 里做）
+	}
+	if v.DayCount >= daily {
+		return v.DayStart.Add(24 * time.Hour).Sub(now)
+	}
+	if !v.SentAt.IsZero() && now.Sub(v.SentAt) < cooldown {
+		return cooldown - now.Sub(v.SentAt)
+	}
+	return 0
+}
+
+func applyNewCode(v *smsCode, phone, code string, now time.Time, ttl time.Duration) {
+	if v.DayStart.IsZero() || now.Sub(v.DayStart) >= 24*time.Hour {
+		v.DayStart, v.DayCount = now, 0
+	}
+	v.DayCount++
+	v.PhoneMask = shared.MaskPhone(phone)
+	v.Scene = resetScene
+	v.CodeHash = smsCodeHash(v.ID, code)
+	v.Attempts = 0
+	v.SentAt = now
+	v.ExpiresAt = now.Add(ttl)
+	v.UsedAt = time.Time{}
+}
+
+// confirmPasswordReset 校验验证码并重置口令。
+func (s *Service) confirmPasswordReset(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Phone       string `json:"phone"`
+		Code        string `json:"code"`
+		NewPassword string `json:"new_password"`
+	}
+	if err := shared.Decode(r, &in); err != nil {
+		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	phone := strings.TrimSpace(in.Phone)
+	code := strings.TrimSpace(in.Code)
+	if len(phone) < 11 || len(code) != 6 {
+		// 与「验证码错误」同文案：格式错误也不透露账号信息。
+		shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
+		return
+	}
+	now := nowForReset()
+	id := smsCodeID(phone, resetScene)
+
+	rec, ok := s.codes.Get(id)
+	if !ok || rec.CodeHash == "" || !rec.UsedAt.IsZero() || now.After(rec.ExpiresAt) ||
+		rec.Attempts >= shared.SMSMaxAttempts() {
+		shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(smsCodeHash(id, code)), []byte(rec.CodeHash)) != 1 {
+		// 失败计数：达上限即作废本条码，挡住 6 位码枚举。
+		_, _, _ = s.codes.Mutate(id, func(v *smsCode) error {
+			v.Attempts++
+			if v.Attempts >= shared.SMSMaxAttempts() {
+				v.CodeHash = ""
+				v.ExpiresAt = now
+			}
+			return nil
+		})
+		shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
+		return
+	}
+
+	// 验证码正确但账号不存在：同样返回 401（不暴露「这个号有没有注册」）。
+	target := s.findByPhone(phone)
+	if target == nil {
+		shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
+		return
+	}
+
+	// 弱口令检查：失败不消耗验证码，用户可以换个强口令重试。
+	if shared.PasswordWeakCheckEnabled() {
+		if reason := shared.CheckPasswordStrength(in.NewPassword, phone); reason != "" {
+			shared.Fail(w, r, http.StatusBadRequest, "口令强度不足："+reason)
+			return
+		}
+	} else if len(in.NewPassword) < 8 {
+		shared.Fail(w, r, http.StatusBadRequest, "新口令至少 8 位")
+		return
+	}
+
+	next := shared.HashPassword(in.NewPassword)
+	stored, err := sealHash(target.ID, next)
+	if err != nil {
+		log.Printf("[user] password sealing failed for %s: %v", target.ID, err)
+		shared.Fail(w, r, http.StatusInternalServerError, "密码重置失败，请稍后重试")
+		return
+	}
+	updated, mutOK, err := s.users.Mutate(target.ID, func(v *shared.User) error {
+		v.PasswordHash, v.Salt = stored, ""
+		// v3.10：重置等于「本人口令可能已泄露」的处置动作，旧 token 必须一起失效，
+		// 否则改完口令、攻击者手里的 token 还能用满 24 小时。
+		v.TokenVer++
+		return nil
+	})
+	if err != nil || !mutOK {
+		log.Printf("[user] password reset failed for %s: ok=%v err=%v", target.ID, mutOK, err)
+		shared.Fail(w, r, http.StatusInternalServerError, "密码重置失败，请稍后重试")
+		return
+	}
+	pushTokenVersion(r.Context(), updated.ID, updated.TokenVer)
+	// v3.14：重置口令同样吊销全部会话（用户此刻最可能正在处置被盗号）。
+	s.revokeAllSessions(r.Context(), updated.ID, "password_reset")
+	// 标记验证码已用（一次性）。
+	_, _, _ = s.codes.Mutate(id, func(v *smsCode) error {
+		v.UsedAt = now
+		v.CodeHash = ""
+		return nil
+	})
+	// 重置成功即清零登录守卫：这是「被恶意锁定的合法用户」的正规恢复通道。
+	s.loginCleared(phone)
+
+	_ = shared.Post(r.Context(), "risk", "/internal/audit", map[string]any{
+		"actor": target.ID, "action": "auth.password.reset", "target": target.ID, "payload": "sms-code",
+	}, nil)
+	if err := shared.Post(r.Context(), "notify", "/internal/notifications", map[string]any{
+		"user_id": target.ID, "title": "密码已重置",
+		"body": "您的登录密码已通过短信验证码重置，所有失败锁定已解除；若非本人操作，请立即联系平台。",
+	}, nil); err != nil {
+		log.Printf("[user] password-reset notification failed: %v", err)
+	}
+	shared.OK(w, r, map[string]any{
+		"reset":  true,
+		"scheme": shared.PasswordSchemeOf(next),
+		"sealed": shared.SecretBoxEnabled(),
+		"token":  s.issueToken(updated, r),
+	})
+}
+
+func (s *Service) findByPhone(phone string) *shared.User {
+	for _, u := range s.users.List() {
+		if u.Phone == phone {
+			found := u
+			return &found
+		}
+	}
+	return nil
+}

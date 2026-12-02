@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 仅用于内网/演示环境加载 HTTP 后端。
+     正式发布必须删除 cleartextTrafficPermitted，改用受信任的 HTTPS 证书。 -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">连线</string>
+    <!-- Android 模拟器访问宿主机用 10.0.2.2；真机请改为后端局域网 IP 或 HTTPS 域名 -->
+    <string name="default_server_url">http://10.0.2.2:18080</string>
+    <string name="compliance_hint">用户端 / 主播端隔离 · 全量抽检 · 命中即断流 · 审计链可校验</string>
+</resources>

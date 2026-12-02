@@ -1,0 +1,252 @@
+# 本地容器化编排：docker compose -f deploy/docker-compose.yml up --build
+# 仅网关对宿主机暴露 18080；服务间通过 SERVICE_<NAME>_URL 走内部网络。
+# 默认启用 MySQL 持久化（DATABASE_DSN）；初始化 DDL 见 deploy/sql/schema.sql。
+# 前端在宿主机执行 `cd web && npm run dev`，其 /api 代理指向 http://127.0.0.1:18080。
+x-service-urls: &service-urls
+  SERVICE_USER_URL: http://user:18101
+  SERVICE_PROVIDER_URL: http://provider:18102
+  SERVICE_SESSION_URL: http://session:18103
+  SERVICE_SIGNALING_URL: http://signaling:18104
+  SERVICE_SAFETY_URL: http://safety:18105
+  SERVICE_BILLING_URL: http://billing:18106
+  SERVICE_RISK_URL: http://risk:18107
+  SERVICE_NOTIFY_URL: http://notify:18108
+  SERVICE_ADMIN_URL: http://admin:18109
+  JWT_SECRET: change-me-in-production
+  INTERNAL_TOKEN: change-me-in-production
+  DATABASE_DSN: "liveplatform:liveplatform_pwd@tcp(mysql:3306)/liveplatform?parseTime=true&charset=utf8mb4"
+  # WebRTC ICE：浏览器从宿主机访问 turn 的 3478 端口；容器内服务间不需要 TURN。
+  # v2.3 起使用 TURN REST API 短期凭证：TURN_SECRET 与 turnserver.conf 的
+  # static-auth-secret 一致；signaling 每次房间令牌签发都生成 TTL 内有效的新凭证。
+  # APP_ENV=production 会强校验 TURN_URL + TURN_SECRET（固定口令模式拒绝启动）。
+  STUN_URL: stun:localhost:3478
+  TURN_URL: turn:localhost:3478?transport=udp
+  # 多地域 / TLS 演练：设置 TURN_URLS 后优先于 TURN_URL，例如
+  # TURN_URLS: "turn:localhost:3478?transport=udp,turns:localhost:5349?transport=tcp"
+  TURN_SECRET: liveplatform-turn-rest-secret
+  TURN_TTL: "15m"
+  # v2.6 内容安全：local 只跑本地规则表（默认，适合演示）；接入真实厂商时切 http
+  # 并配置 ENDPOINT / SECRET，厂商故障按 FAIL_MODE 处置（closed 拒绝投递，默认）。
+  # APP_ENV=production 会强校验 provider=http + ENDPOINT + SECRET 且非 fail-open。
+  MODERATION_PROVIDER: local
+  MODERATION_FAIL_MODE: closed
+  MODERATION_TIMEOUT: "1500ms"
+  # v2.7 个人数据导出凭据：缺省回退 JWT_SECRET（建议单独配置一套独立密钥），
+  # 默认 10 分钟有效、24 小时内最多申领 3 次。
+  EXPORT_TICKET_TTL: "10m"
+  EXPORT_DAILY_LIMIT: "3"
+  # v3.5 导出口令保护的 KDF 轮数（PBKDF2-HMAC-SHA256，OWASP 推荐 600k；
+  # 会夹紧到 ≥100k，调低无效）。选 PBKDF2 而不是 argon2id 是因为信封要在
+  # 用户侧解开：WebCrypto / Python 都原生支持 PBKDF2，没有原生 argon2id。
+  EXPORT_PBKDF2_ITERATIONS: "600000"
+  # v2.8 支付回调：PAY_SECRET 是回调 HMAC 密钥，必须与支付机构约定的一致；
+  # 回调时间窗默认 ±5m；ALLOW_MOCK_PAY=false 关闭演示直付（生产守卫强制 false）。
+  PAY_SECRET: liveplatform-dev-pay-secret
+  PAY_CALLBACK_WINDOW: "5m"
+  ALLOW_MOCK_PAY: "true"
+  # v2.9 资金出站任务：结算 / 退款失败后的重试上限与投递租约（秒）。
+  MONEY_MAX_ATTEMPTS: "6"
+  MONEY_LEASE_SECONDS: "30"
+  CALL_RING_SECONDS: "45"
+  SWEEP_INTERVAL_SECONDS: "10"
+  NO_SHOW_GRACE_MINUTES: "10"
+  # v3.1 幂等键：同键请求在 in_progress 状态下的最长滞留时间（秒），
+  # 超时视为持有者已崩溃、允许接管重跑；需明显大于接口 P99 耗时，默认 60s。
+  IDEMPOTENCY_STALE_SECONDS: "60"
+
+x-mysql-dep: &mysql-dep
+  mysql:
+    condition: service_healthy
+
+services:
+  # TURN 中继：对称 NAT / 跨运营商场景必须依赖 relay 候选，浏览器侧由
+  # signaling-svc 的 /rooms/{id}/token 与 WS hello 下发 ice_servers。
+  turn:
+    image: coturn/coturn:4.6.2
+    # 默认明文 3478；TLS 演练用 TURN_CONF=./turn/turnserver-tls.conf（需先跑 scripts/gen-turn-cert.sh）
+    command: ["-c", "/etc/coturn/turnserver.conf"]
+    volumes:
+      - ${TURN_CONF:-./turn/turnserver.conf}:/etc/coturn/turnserver.conf:ro
+      - ./turn/certs:/etc/coturn/certs:ro
+    ports:
+      - "3478:3478/udp"
+      - "3478:3478/tcp"
+      - "5349:5349/tcp"
+      - "5349:5349/udp"
+      - "49152-49200:49152-49200/udp"
+    restart: unless-stopped
+
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: liveplatform_root
+      MYSQL_DATABASE: liveplatform
+      MYSQL_USER: liveplatform
+      MYSQL_PASSWORD: liveplatform_pwd
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./sql/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-pliveplatform_root"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  user:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args: { SERVICE: user-svc }
+    environment:
+      <<: *service-urls
+      # v3.3 密码摘要（argon2id）：只有 user-svc 真正算密码，其他服务不需要这组参数。
+      # 默认 m=64MiB/t=3/p=2；APP_ENV=production 时低于 OWASP 最低配置
+      # （m<19456 或 t<2）会拒绝启动。MAX_CONCURRENCY 是内存闸门：
+      # 每次校验占 m KiB，超出的请求排队而不是把进程 OOM 掉。
+      PASSWORD_ARGON2_MEMORY: "65536"
+      PASSWORD_ARGON2_ITERATIONS: "3"
+      PASSWORD_ARGON2_PARALLELISM: "2"
+      PASSWORD_ARGON2_MAX_CONCURRENCY: "4"
+      # v3.4 登录防护：同一手机号在窗口内失败达阈值即临时锁定。
+      # 按手机号计数（换 IP 绕不过），锁定期间正确口令同样拒绝；
+      # 管理员可在 /api/v1/admin/login-guard 查看并人工解锁。
+      LOGIN_FAIL_LIMIT: "5"
+      LOGIN_FAIL_WINDOW: "10m"
+      LOGIN_LOCK_SECONDS: "15m"
+      # v3.6 注册弱口令拒绝（默认开启；off 仅供灰度/排障）。
+      # 只在注册入口生效，存量账号登录不受影响。
+      PASSWORD_REJECT_WEAK: "true"
+      # v3.8 短信验证码通道（忘记密码重置）。本地开发用 log：验证码写服务日志，
+      # 冒烟脚本据此取值；APP_ENV=production 时守卫强制 SMS_PROVIDER=http。
+      SMS_PROVIDER: "log"
+      SMS_CODE_TTL: "5m"
+      SMS_RESEND_COOLDOWN: "60s"
+      SMS_DAILY_LIMIT: "5"
+      SMS_MAX_ATTEMPTS: "5"
+      # v3.9 网段级撞库告警：同一网段在窗口内锁定的不同账号数达阈值，
+      # 即写审计链并给全部管理员发站内信（同网段同窗口只告警一次）。
+      LOGIN_ALERT_SUBNET_LOCKS: "5"
+      LOGIN_ALERT_WINDOW: "10m"
+      # v3.13 异地登录告警：登录成功后若网段是该账号首次出现，给本人发站内信
+      # （首次登录只建立基线，同网段不重复通知；上限防「通知刷爆」）。
+      LOGIN_NET_ALERT_MAX_PER_DAY: "5"
+      LOGIN_NET_ALERT_WINDOW: "24h"
+      # v3.11 密码摘要信封加密：AES-256-GCM，AAD 绑定用户 id；密钥来自密钥环，
+      # 生产由 KMS 下发（SECRET_BOX_KEY_ID 指向活跃项，旧密钥留在环里继续解密）。
+      # 这里的值仅供本地编排演示，禁止用于任何真实环境。
+      SECRET_BOX_KEYS: "dev-k1:bGl2ZXBsYXRmb3JtLWRldi1zZWNyZXQtYm94LWtleSE="
+      SECRET_BOX_KEY_ID: "dev-k1"
+      # v3.12 两步验证（TOTP）：强制哪些角色必须开启。空 = 不强制（本地演示需要
+      # 能直接用口令进后台）；APP_ENV=production 时守卫强制要求含 admin。
+      MFA_REQUIRED_ROLES: "${MFA_REQUIRED_ROLES:-}"
+      # 恢复码校验值的密钥：单独配置，轮换 JWT 密钥不会顺带作废所有恢复码。
+      # 留空回退 JWT_SECRET（仅本地编排演示）。
+      MFA_RECOVERY_SECRET: "${MFA_RECOVERY_SECRET:-}"
+      MFA_ISSUER: "连线"
+    depends_on: *mysql-dep
+  provider:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args: { SERVICE: provider-svc }
+    environment:
+      <<: *service-urls
+      # v3.2 审核词表外置：只挂给真正执行审核的服务。改完调
+      # POST /api/v1/safety/moderation/lexicon/reload 生效，无需重启。
+      MODERATION_LEXICON: /app/moderation/lexicon.json
+    volumes:
+      - ./moderation/lexicon.json:/app/moderation/lexicon.json:ro
+    depends_on: *mysql-dep
+  session:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args: { SERVICE: session-svc }
+    environment:
+      <<: *service-urls
+      # v3.2 审核词表外置：只挂给真正执行审核的服务。改完调
+      # POST /api/v1/safety/moderation/lexicon/reload 生效，无需重启。
+      MODERATION_LEXICON: /app/moderation/lexicon.json
+    volumes:
+      - ./moderation/lexicon.json:/app/moderation/lexicon.json:ro
+    depends_on: *mysql-dep
+  signaling:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args: { SERVICE: signaling-svc }
+    environment: *service-urls
+    depends_on: *mysql-dep
+  safety:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args: { SERVICE: safety-svc }
+    environment:
+      <<: *service-urls
+      # v3.2 审核词表外置：只挂给真正执行审核的服务。改完调
+      # POST /api/v1/safety/moderation/lexicon/reload 生效，无需重启。
+      MODERATION_LEXICON: /app/moderation/lexicon.json
+    volumes:
+      - ./moderation/lexicon.json:/app/moderation/lexicon.json:ro
+    depends_on: *mysql-dep
+  billing:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args: { SERVICE: billing-svc }
+    environment: *service-urls
+    depends_on: *mysql-dep
+  risk:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args: { SERVICE: risk-svc }
+    environment: *service-urls
+    depends_on: *mysql-dep
+  notify:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args: { SERVICE: notify-svc }
+    environment: *service-urls
+    depends_on: *mysql-dep
+  admin:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args: { SERVICE: admin-svc }
+    environment: *service-urls
+    depends_on: *mysql-dep
+  gateway:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args: { SERVICE: gateway }
+    environment:
+      <<: *service-urls
+      # v3.10 token 吊销：网关缓存 uid → token 版本，默认 5 秒；user-svc 改密 /
+      # 重置 / 退出所有设备 / 封禁时会主动推新版本，推送到达即生效，TTL 只是兜底。
+      # fail-open 会把「user-svc 抖一下」变成吊销绕过窗口，生产守卫拒绝该组合。
+      TOKEN_VER_CACHE_TTL: "5s"
+      TOKEN_VER_FAIL_OPEN: "0"
+      # v3.12 两步验证闸门：被强制的角色必须手持 claims.mfa 的 token。
+      # 网关与 user-svc 读同一份变量，避免两处判定分歧。
+      MFA_REQUIRED_ROLES: "${MFA_REQUIRED_ROLES:-}"
+    ports:
+      - "18080:18080"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      user: { condition: service_started }
+      provider: { condition: service_started }
+      session: { condition: service_started }
+      signaling: { condition: service_started }
+      safety: { condition: service_started }
+      billing: { condition: service_started }
+      risk: { condition: service_started }
+      notify: { condition: service_started }
+      admin: { condition: service_started }
+
+volumes:
+  mysql-data:

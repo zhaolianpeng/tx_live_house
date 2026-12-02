@@ -1,0 +1,24 @@
+[Unit]
+Description=Live Platform backend (gateway :18080 + 9 microservices :18101-18109)
+Documentation=file:///opt/live-platform/README-deploy.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/live-platform
+EnvironmentFile=-/opt/live-platform/.env
+ExecStart=/opt/live-platform/run.sh
+ExecStop=/opt/live-platform/stop.sh
+Restart=on-failure
+RestartSec=3
+# 一个服务崩了就让整套重启：这 10 个进程是同一条业务链路的组成部分，
+# 只重启其中一个会让「网关说 UP、实际调用 502」的中间态持续存在。
+KillMode=control-group
+TimeoutStopSec=20
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

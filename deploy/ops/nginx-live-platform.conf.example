@@ -1,0 +1,33 @@
+# 启用前提：有一个指向本机的域名（把 live.example.com 换掉），且已签好证书。
+# 目的：把 18080 藏在回环地址后面，对外只给 TLS；同时补上最基础的限速。
+#
+# 安装：sudo cp 本文件 /etc/nginx/sites-available/live-platform.conf
+#       sudo ln -s /etc/nginx/sites-available/live-platform.conf /etc/nginx/sites-enabled/
+#       sudo nginx -t && sudo systemctl reload nginx
+server {
+    listen 443 ssl http2;
+    server_name live.example.com;
+
+    ssl_certificate     /etc/ssl/live.example.com/fullchain.pem;
+    ssl_certificate_key /etc/ssl/live.example.com/privkey.pem;
+
+    # WebSocket（信令）必须放行 Upgrade，否则长连会被降级成轮询/失败。
+    location / {
+        proxy_pass         http://127.0.0.1:18080;
+        proxy_http_version 1.1;
+        proxy_set_header   Host              $host;
+        proxy_set_header   X-Real-IP         $remote_addr;
+        proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header   X-Forwarded-Proto $scheme;
+        proxy_set_header   Upgrade           $http_upgrade;
+        proxy_set_header   Connection        "upgrade";
+        proxy_read_timeout 3600s;   # 长连信令
+        client_max_body_size 20m;   # 作品集 / 证据上传
+    }
+}
+
+server {
+    listen 80;
+    server_name live.example.com;
+    return 301 https://$host$request_uri;
+}

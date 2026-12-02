@@ -1,0 +1,286 @@
+package safety
+
+import (
+	"log"
+	"net/http"
+	"time"
+
+	"liveplatform/internal/shared"
+)
+
+// 设计原则与参考文档相反：默认全量抽检，命中即强制断流并留证，
+// 不允许出现「有检测功能但不完全封禁」的放任策略。
+var ViolationCategories = []string{
+	"涉黄低俗", "赌博引流", "暴恐内容", "违法涉政", "辱骂攻击", "隐私泄露", "未成年人出镜", "诈骗诱导", "其他违规",
+}
+
+type InspectionTask struct {
+	ID         string `json:"id"`
+	SessionID  string `json:"session_id"`
+	UserID     string `json:"user_id"`
+	ProviderID string `json:"provider_id"`
+	Mode       string `json:"mode"`
+	CreatedAt  string `json:"created_at"`
+}
+
+func (t InspectionTask) GetID() string { return t.ID }
+
+type Service struct {
+	cases    shared.Storer[shared.SafetyCase]
+	evidence shared.Storer[shared.Evidence]
+	tasks    shared.Storer[InspectionTask]
+	appeals  shared.Storer[shared.Appeal]
+}
+
+func New() *Service {
+	return &Service{
+		cases:    shared.NewTable[shared.SafetyCase]("safety_cases"),
+		evidence: shared.NewTable[shared.Evidence]("evidence"),
+		tasks:    shared.NewTable[InspectionTask]("inspection_tasks"),
+		appeals:  shared.NewTable[shared.Appeal]("appeals"),
+	}
+}
+
+func (s *Service) Register(mux *http.ServeMux) {
+	mux.HandleFunc("POST /internal/safety/register", s.register)
+	mux.HandleFunc("GET /internal/dashboard", s.dashboard)
+	mux.HandleFunc("POST /internal/safety/scan-callback", s.scanCallback)
+	mux.HandleFunc("POST /internal/safety/crisis", s.crisisIntake)
+	mux.HandleFunc("POST /api/v1/safety/scan-callback", s.scanCallback)
+	mux.HandleFunc("POST /api/v1/safety/cases", s.report)
+	mux.HandleFunc("GET /api/v1/safety/cases", s.listCases)
+	mux.HandleFunc("POST /api/v1/safety/cases/{id}/decision", s.decide)
+	mux.HandleFunc("GET /api/v1/safety/evidence", s.listEvidence)
+	// v3.2 内容安全词表运维：查看当前生效规则与 shadow 命中、热加载。
+	mux.HandleFunc("GET /api/v1/safety/moderation/lexicon", s.moderationLexicon)
+	mux.HandleFunc("POST /api/v1/safety/moderation/lexicon/reload", s.moderationLexiconReload)
+	mux.HandleFunc("GET /api/v1/safety/tasks", s.listTasks)
+	mux.HandleFunc("POST /api/v1/appeals", s.createAppeal)
+	mux.HandleFunc("GET /api/v1/appeals", s.listAppeals)
+	mux.HandleFunc("POST /api/v1/appeals/{id}/decision", s.decideAppeal)
+	mux.HandleFunc("GET /internal/appeals", s.internalAppeals)
+}
+
+// register 每个会话建立时强制登记抽检任务，mode=full_scan。
+func (s *Service) register(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		SessionID  string `json:"session_id"`
+		UserID     string `json:"user_id"`
+		ProviderID string `json:"provider_id"`
+	}
+	if err := shared.Decode(r, &in); err != nil {
+		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	task := InspectionTask{
+		ID: shared.NewID("tsk"), SessionID: in.SessionID, UserID: in.UserID,
+		ProviderID: in.ProviderID, Mode: "full_scan", CreatedAt: shared.Now(),
+	}
+	s.tasks.Put(task)
+	_ = shared.Post(r.Context(), "risk", "/internal/audit", map[string]any{
+		"actor": "safety-svc", "action": "safety.inspection.register", "target": in.SessionID, "payload": "full_scan",
+	}, nil)
+	shared.Created(w, r, task)
+}
+
+func validCategory(c string) bool {
+	for _, v := range ViolationCategories {
+		if v == c {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) addEvidence(caseID, sessionID, digest, note string) shared.Evidence {
+	prev := ""
+	if list := s.evidence.List(); len(list) > 0 {
+		prev = list[0].Hash
+	}
+	created := shared.Now()
+	e := shared.Evidence{
+		ID: shared.NewID("evd"), CaseID: caseID, SessionID: sessionID, SHA256: digest,
+		PrevHash: prev, Hash: shared.HashChain(prev, caseID+sessionID+digest+created),
+		ObjectKey: "worm://evidence/" + caseID, RetentionUntil: time.Now().AddDate(0, 6, 0).Format(time.RFC3339),
+		CreatedAt: created,
+	}
+	s.evidence.Put(e)
+	log.Printf("[safety] evidence stored case=%s note=%s hash=%s", caseID, note, e.Hash[:12])
+	return e
+}
+
+func (s *Service) scanCallback(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		SessionID    string `json:"session_id"`
+		Category     string `json:"category"`
+		Severity     string `json:"severity"`
+		Detail       string `json:"detail"`
+		EvidenceHash string `json:"evidence_sha256"`
+		UserID       string `json:"user_id"`
+	}
+	if err := shared.Decode(r, &in); err != nil {
+		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !validCategory(in.Category) {
+		shared.Fail(w, r, http.StatusBadRequest, "违规类别不在受控清单内")
+		return
+	}
+	if in.Severity == "" {
+		in.Severity = "medium"
+	}
+	if in.EvidenceHash == "" {
+		in.EvidenceHash = shared.HashChain("", in.SessionID+in.Category+shared.Now())
+	}
+	immediate := in.Severity == "high" || in.Severity == "critical" || in.Category == "涉黄低俗" || in.Category == "赌博引流"
+	decision := "pending"
+	if immediate {
+		decision = "auto_terminated"
+	}
+	c := shared.SafetyCase{
+		ID: shared.NewID("cas"), SessionID: in.SessionID, Source: "machine", Category: in.Category,
+		Severity: in.Severity, Detail: in.Detail, Decision: decision,
+		EvidenceHash: in.EvidenceHash, CreatedAt: shared.Now(),
+	}
+	if immediate {
+		c.DecidedAt = shared.Now()
+		c.Reviewer = "auto-policy"
+	}
+	s.cases.Put(c)
+	s.addEvidence(c.ID, in.SessionID, in.EvidenceHash, "machine-callback")
+	if immediate {
+		s.enforce(r, c, in.UserID)
+	}
+	shared.Created(w, r, map[string]any{"case": c, "immediate_termination": immediate})
+}
+
+// enforce 是不可绕过的处置动作：断流 → 风控升级 → 通知 → 审计。
+func (s *Service) enforce(r *http.Request, c shared.SafetyCase, userID string) {
+	if err := shared.Post(r.Context(), "session", "/internal/sessions/"+c.SessionID+"/terminate", map[string]any{
+		"reason": "内容安全策略命中：" + c.Category, "case_id": c.ID,
+	}, nil); err != nil {
+		log.Printf("[safety] terminate session %s failed: %v", c.SessionID, err)
+	}
+	_ = shared.Post(r.Context(), "risk", "/internal/risk/violation", map[string]any{
+		"user_id": userID, "case_id": c.ID, "category": c.Category, "session_id": c.SessionID,
+	}, nil)
+	_ = shared.Post(r.Context(), "notify", "/internal/notifications", map[string]any{
+		"user_id": userID, "title": "连线已被安全策略终止",
+		"body": "检测到「" + c.Category + "」，连线已强制结束并进入人工复核。如有异议可发起申诉。",
+	}, nil)
+	_ = shared.Post(r.Context(), "risk", "/internal/audit", map[string]any{
+		"actor": "safety-svc", "action": "safety.terminate", "target": c.SessionID, "payload": c.Category + "/" + c.ID,
+	}, nil)
+}
+
+func (s *Service) report(w http.ResponseWriter, r *http.Request) {
+	uid, _, _ := shared.Identity(r)
+	var in struct {
+		SessionID string `json:"session_id"`
+		Category  string `json:"category"`
+		Detail    string `json:"detail"`
+	}
+	if err := shared.Decode(r, &in); err != nil {
+		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !validCategory(in.Category) {
+		shared.Fail(w, r, http.StatusBadRequest, "违规类别不在受控清单内")
+		return
+	}
+	c := shared.SafetyCase{
+		ID: shared.NewID("cas"), SessionID: in.SessionID, Source: "report", Category: in.Category,
+		Severity: "medium", Detail: in.Detail, Decision: "pending", ReporterID: uid, CreatedAt: shared.Now(),
+	}
+	s.cases.Put(c)
+	s.addEvidence(c.ID, in.SessionID, shared.HashChain("", uid+in.SessionID+in.Detail), "user-report")
+	shared.Created(w, r, c)
+}
+
+func (s *Service) listCases(w http.ResponseWriter, r *http.Request) {
+	uid, role, _ := shared.Identity(r)
+	items := s.cases.List()
+	if r.URL.Query().Get("scope") == "mine" && role != "admin" {
+		mine := make([]shared.SafetyCase, 0)
+		for _, c := range items {
+			if c.ReporterID == uid {
+				mine = append(mine, c)
+			}
+		}
+		items = mine
+	}
+	shared.OK(w, r, map[string]any{"items": items, "total": len(items), "categories": ViolationCategories})
+}
+
+func (s *Service) decide(w http.ResponseWriter, r *http.Request) {
+	_, role, _ := shared.Identity(r)
+	if role != "admin" && !shared.IsInternal(r) {
+		shared.Fail(w, r, http.StatusForbidden, "需要管理员权限")
+		return
+	}
+	var in struct {
+		Decision string `json:"decision"`
+		Reason   string `json:"reason"`
+		UserID   string `json:"user_id"`
+	}
+	if err := shared.Decode(r, &in); err != nil {
+		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	decision := "dismissed"
+	if in.Decision == "confirm" {
+		decision = "confirmed"
+	}
+	c, ok, _ := s.cases.Mutate(r.PathValue("id"), func(v *shared.SafetyCase) error {
+		v.Decision, v.DecidedAt, v.Reviewer = decision, shared.Now(), "admin"
+		return nil
+	})
+	if !ok {
+		shared.Fail(w, r, http.StatusNotFound, "工单不存在")
+		return
+	}
+	actor, _, _ := shared.Identity(r)
+	if actor == "" {
+		actor = "system"
+	}
+	_ = shared.Post(r.Context(), "risk", "/internal/audit", map[string]any{
+		"actor": actor, "action": "safety.review", "target": c.ID, "payload": decision + ":" + in.Reason,
+	}, nil)
+	if decision == "confirmed" {
+		s.enforce(r, c, in.UserID)
+	}
+	shared.OK(w, r, c)
+}
+
+func (s *Service) listEvidence(w http.ResponseWriter, r *http.Request) {
+	items := s.evidence.List()
+	shared.OK(w, r, map[string]any{"items": items, "total": len(items)})
+}
+
+func (s *Service) listTasks(w http.ResponseWriter, r *http.Request) {
+	items := s.tasks.List()
+	shared.OK(w, r, map[string]any{"items": items, "total": len(items), "default_mode": "full_scan"})
+}
+
+func (s *Service) dashboard(w http.ResponseWriter, r *http.Request) {
+	pending, terminated := 0, 0
+	for _, c := range s.cases.List() {
+		if c.Decision == "pending" {
+			pending++
+		}
+		if c.Decision == "auto_terminated" || c.Decision == "confirmed" {
+			terminated++
+		}
+	}
+	appealPending := 0
+	for _, a := range s.appeals.List() {
+		if a.State == "pending" {
+			appealPending++
+		}
+	}
+	shared.OK(w, r, map[string]any{
+		"case_total": s.cases.Count(), "case_pending": pending, "case_terminated": terminated,
+		"inspection_task_total": s.tasks.Count(), "inspection_mode": "full_scan", "evidence_total": s.evidence.Count(),
+		"appeal_pending": appealPending, "appeal_total": s.appeals.Count(),
+	})
+}

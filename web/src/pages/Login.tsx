@@ -1,0 +1,256 @@
+import { useEffect, useState } from 'react'
+import { post, auth, homeFor } from '../api/client'
+import type { User } from '../api/client'
+import { useApp } from '../context'
+import { Notice } from '../components/ui'
+import KycModal from '../components/KycModal'
+
+export default function Login() {
+  const { setUser, navigate, toast } = useApp()
+  const [tab, setTab] = useState<'login' | 'register' | 'reset'>('login')
+  const [phone, setPhone] = useState('')
+  const [password, setPassword] = useState('')
+  const [nickname, setNickname] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [kycOpen, setKycOpen] = useState(false)
+  // v3.8 忘记密码：短信验证码两步（申领 → 校验并设新口令）。
+  const [resetCode, setResetCode] = useState('')
+  const [resetPass, setResetPass] = useState('')
+  const [cooldown, setCooldown] = useState(0)
+  // v3.12 两步验证：口令正确只换来一枚 5 分钟的一次性 ticket，还要一个动态码。
+  // 单输入框同时接受 6 位动态码与恢复码（长度/连字符自动区分），少一个选择就少一次犹豫。
+  const [mfaTicket, setMfaTicket] = useState('')
+  const [mfaCode, setMfaCode] = useState('')
+
+  // 「获取验证码」按钮的倒计时（服务端另有 60s 冷却与 5 次/日限额，前端只是提示）。
+  useEffect(() => {
+    if (cooldown <= 0) return
+    const t = setTimeout(() => setCooldown(cooldown - 1), 1000)
+    return () => clearTimeout(t)
+  }, [cooldown])
+
+  async function sendResetCode() {
+    try {
+      const out = await post<{ sent: boolean; retry_after?: number }>('/api/v1/auth/password-reset/request', { phone })
+      if (out.retry_after) {
+        setCooldown(out.retry_after)
+        toast('稍后再试', `同一手机号 ${out.retry_after} 秒后可重新获取验证码`, 'error')
+      } else {
+        setCooldown(60)
+        toast('验证码已发送', '5 分钟内有效；未收到请检查号码或稍后重试')
+      }
+    } catch (e) {
+      toast('发送失败', (e as Error).message, 'error')
+    }
+  }
+
+  async function submitReset() {
+    setBusy(true)
+    try {
+      await post('/api/v1/auth/password-reset/confirm', { phone, code: resetCode, new_password: resetPass })
+      setPassword(resetPass)
+      setResetCode('')
+      setResetPass('')
+      setTab('login')
+      toast('密码已重置', '请使用新密码登录；失败锁定已一并解除')
+    } catch (e) {
+      toast('重置失败', (e as Error).message, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function finish(token: string, user: User) {
+    auth.save(token, user)
+    setUser(user)
+    if (user.kyc_status !== 'verified') {
+      setKycOpen(true)
+      toast('请先完成实名认证', '成年人与实名校验通过后才可发起连线', 'ok')
+    } else {
+      toast('登录成功', '欢迎回来，' + user.nickname + ' · ' + (user.role === 'provider' ? '主播端' : user.role === 'admin' ? '管理端' : '用户端'))
+      navigate(homeFor(user))
+    }
+  }
+
+  async function submit() {
+    setBusy(true)
+    try {
+      const path = tab === 'login' ? '/api/v1/auth/login' : '/api/v1/auth/register'
+      const body = tab === 'login' ? { phone, password } : { phone, password, nickname }
+      const data = await post<{
+        token?: string; user?: User
+        mfa_required?: boolean; ticket?: string; mfa_setup_required?: boolean
+      }>(path, body)
+      // v3.12：已绑定两步验证的账号，这里拿不到 token，只有一枚短时 ticket。
+      // 响应里没有 token 是服务端刻意的（否则第二因子可以整段跳过）。
+      if (data.mfa_required && data.ticket) {
+        setMfaTicket(data.ticket)
+        setMfaCode('')
+        toast('需要两步验证', '请输入验证器 App 中的 6 位动态码；手机不在身边可用恢复码')
+        return
+      }
+      if (data.mfa_setup_required) {
+        // 被强制两步验证的角色：能登录，但业务接口在绑定完成前会被网关拦住。
+        toast('该角色要求两步验证', '已登录，请先在「账户安全」完成绑定，否则业务接口会被拒绝', 'error')
+      }
+      await finish(data.token as string, data.user as User)
+    } catch (e) {
+      toast('操作失败', (e as Error).message, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function submitMFA() {
+    setBusy(true)
+    try {
+      // 恢复码形如 ABCDE-FGHJK（10 位 + 连字符）；6 位纯数字才是动态码。
+      const compact = mfaCode.replace(/[^0-9A-Za-z]/g, '')
+      const body = compact.length >= 10
+        ? { ticket: mfaTicket, recovery_code: mfaCode }
+        : { ticket: mfaTicket, code: mfaCode }
+      const data = await post<{ token: string; user: User; recovery_used: boolean; recovery_remaining: number }>(
+        '/api/v1/auth/mfa/verify', body)
+      setMfaTicket('')
+      setMfaCode('')
+      if (data.recovery_used) {
+        toast('已用恢复码登录', `该恢复码已作废，还剩 ${data.recovery_remaining} 个；建议尽快重新生成`)
+      }
+      await finish(data.token, data.user)
+    } catch (e) {
+      toast('验证失败', (e as Error).message, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function closeKyc() {
+    setKycOpen(false)
+    const u = auth.user()
+    if (u) navigate(homeFor(u))
+  }
+
+  return (
+    <div className="login-wrap">
+      <div className="login-hero">
+        <div className="brand" style={{ padding: 0 }}>
+          <div className="brand-mark">连</div>
+          <div>
+            <div className="brand-name">连线平台</div>
+            <div className="brand-sub">合规一对一音视频服务</div>
+          </div>
+        </div>
+        <h1 className="hero-title">专业服务，<br />每一次连线都可审计</h1>
+        <p className="hero-desc">
+          面向穿搭顾问与情感倾听/关系咨询的一对一实时音视频平台。以专业资质为核心，按服务时长直付结算，
+          全量内容抽检与强制合规闸门贯穿每一次会话。
+        </p>
+        <div className="hero-points">
+          <div className="hero-point"><span className="hero-num">1</span><span>实名与成年人准入；服务者资质人工审核，未通过不可上线</span></div>
+          <div className="hero-point"><span className="hero-num">2</span><span>建会话前置风控：黑名单、频次、单笔与单日消费上限</span></div>
+          <div className="hero-point"><span className="hero-num">3</span><span>全量内容抽检，命中违规立即断流，证据哈希链与操作审计留痕</span></div>
+          <div className="hero-point"><span className="hero-num">4</span><span>金币为单用途预付（1 元 = 10 金币，余额可退），不设提现、抽奖、返佣与消费排行</span></div>
+          <div className="hero-point"><span className="hero-num">5</span><span>用户端 / 主播端严格分离：仅主播可开播，用户付费邀请后自选是否开启本地摄像头</span></div>
+        </div>
+        <div className="mt-24">
+          <Notice>
+            本平台不提供私密陪伴、博彩抽奖、虚拟币提现/转让、邀请返现或可回放的私密录屏功能。详细边界见「合规说明」。
+          </Notice>
+        </div>
+      </div>
+
+      <div className="login-panel">
+        <div className="login-box">
+          <h2 className="page-title">账号登录</h2>
+          <p className="page-desc mb-16">没有账号？切换到「注册」，用手机号验证码完成注册与实名</p>
+          {mfaTicket ? (
+            <div className="mt-8">
+              <div className="mb-16">
+                <Notice>
+                  口令已验证，但<strong>还没有登录态</strong>：请输入验证器 App 中的 6 位动态码完成第二步。
+                  手机不在身边时可直接输入一枚恢复码（形如 <span className="mono">ABCDE-FGHJK</span>，用后作废）。
+                </Notice>
+              </div>
+              <div className="field">
+                <label>动态码 / 恢复码</label>
+                <input value={mfaCode} onChange={(e) => setMfaCode(e.target.value)}
+                  placeholder="6 位数字，或 10 位恢复码"
+                  autoFocus inputMode="numeric" autoComplete="one-time-code"
+                  onKeyDown={(e) => e.key === 'Enter' && submitMFA()} />
+              </div>
+              <button className="btn btn-primary btn-block" onClick={submitMFA} disabled={busy || !mfaCode}>
+                {busy ? '验证中…' : '验证并登录'}
+              </button>
+              <button className="btn btn-block mt-8" disabled={busy}
+                onClick={() => { setMfaTicket(''); setMfaCode('') }}>
+                返回重新输入口令
+              </button>
+              <div className="tiny dim mt-8">
+                验证会话 5 分钟内有效，且同一枚动态码只能用一次（防止截获后重放）。
+                连续输错 5 次会与口令错误共用同一份计数并临时锁定——这也是为什么错码不能当"再试一次"。
+              </div>
+            </div>
+          ) : (
+            <>
+          <div className="tabs">
+            <div className={'tab ' + (tab === 'login' ? 'active' : '')} onClick={() => setTab('login')}>登录</div>
+            <div className={'tab ' + (tab === 'register' ? 'active' : '')} onClick={() => setTab('register')}>注册</div>
+            <div className={'tab ' + (tab === 'reset' ? 'active' : '')} onClick={() => setTab('reset')}>忘记密码</div>
+          </div>
+          {tab === 'register' && (
+            <div className="field">
+              <label>昵称</label>
+              <input value={nickname} onChange={(e) => setNickname(e.target.value)} placeholder="选填" />
+            </div>
+          )}
+          <div className="field">
+            <label>手机号</label>
+            <input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="11 位手机号" />
+          </div>
+          {tab === 'reset' ? (
+            <>
+              <div className="field">
+                <label>短信验证码</label>
+                <div className="row">
+                  <input value={resetCode} onChange={(e) => setResetCode(e.target.value)}
+                    placeholder="6 位验证码" style={{ flex: 1 }} />
+                  <button className="btn btn-sm" disabled={cooldown > 0} onClick={sendResetCode}>
+                    {cooldown > 0 ? `${cooldown}s 后重发` : '获取验证码'}
+                  </button>
+                </div>
+              </div>
+              <div className="field">
+                <label>新密码（≥ 8 位）</label>
+                <input type="password" value={resetPass} onChange={(e) => setResetPass(e.target.value)}
+                  placeholder="纯数字、键盘序列与常见弱词会被拒绝" autoComplete="new-password" />
+              </div>
+              <button className="btn btn-primary btn-block" onClick={submitReset}
+                disabled={busy || !resetCode || !resetPass}>
+                {busy ? '处理中…' : '重置密码'}
+              </button>
+              <div className="tiny dim mt-8">
+                验证码 5 分钟内有效、一次性使用，错误 5 次即作废；重置成功后所有失败锁定会一并解除。
+                未注册的号码同样显示「已发送」（不泄露账号是否存在）。
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="field">
+                <label>密码</label>
+                <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="至少 8 位" onKeyDown={(e) => e.key === 'Enter' && submit()} />
+              </div>
+              <button className="btn btn-primary btn-block" onClick={submit} disabled={busy}>
+                {busy ? '处理中…' : tab === 'login' ? '登录' : '注册并完成实名'}
+              </button>
+            </>
+          )}
+            </>
+          )}
+        </div>
+      </div>
+
+      <KycModal open={kycOpen} onClose={closeKyc} optional
+        onDone={(u) => { setUser(u); navigate(homeFor(u)) }} />
+    </div>
+  )
+}
