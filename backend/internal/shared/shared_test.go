@@ -219,6 +219,12 @@ func TestValidateProductionConfig(t *testing.T) {
 		t.Fatalf("production mode accepted upload dir inside web root: %v", err)
 	}
 	t.Setenv("UPLOAD_DIR", t.TempDir())
+	// v3.62：快照完整性签名密钥。生产强制 DATABASE_DSN，但 MySQL 不可用时会
+	// fallback 到内存表；若配了 SNAPSHOT_DIR，无签名快照可被离线篡改后重启生效。
+	if err := ValidateProductionConfig(); err == nil || !strings.Contains(err.Error(), "SNAPSHOT_HMAC_KEY") {
+		t.Fatalf("production mode accepted unsigned snapshots: %v", err)
+	}
+	t.Setenv("SNAPSHOT_HMAC_KEY", "snap-k7")
 	if err := ValidateProductionConfig(); err != nil {
 		t.Fatalf("valid production config rejected: %v", err)
 	}

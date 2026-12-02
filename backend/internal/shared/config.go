@@ -105,6 +105,12 @@ func ValidateProductionConfig() error {
 	if DatabaseDSN() == "" {
 		missing = append(missing, "DATABASE_DSN")
 	}
+	// v3.62：快照完整性签名密钥。生产强制 DATABASE_DSN，但 MySQL 不可用时会
+	// fallback 到内存表——若恰好配置了 SNAPSHOT_DIR，未签名的快照文件可以被
+	// 离线篡改后重启生效；强制配钥让 fallback 路径也覆盖完整性校验。
+	if SnapshotHMACKey() == "" {
+		missing = append(missing, "SNAPSHOT_HMAC_KEY")
+	}
 	if len(TURNURLs()) == 0 {
 		missing = append(missing, "TURN_URLS/TURN_URL")
 	}

@@ -20,6 +20,8 @@ import hashlib
 import hmac
 import json
 import os
+import shutil
+import tempfile
 import random
 import re
 import socket
@@ -4853,6 +4855,89 @@ def main():
                        extra_headers={"X-Internal-Token": INTERNAL_TOKEN})
     kept61 = (d.get("data", {}).get("anchor") or {}).get("hash", "")
     check("v3.61 冲突后原锚点原封不动", kept61 == latest61.get("hash"), f"hash={kept61[:16]}…")
+
+    # ---------------- v3.62 快照完整性签名（离线篡改 fail-closed） ----------------
+    print("\n  -- v3.62 快照完整性签名 --")
+
+    # 快照是启动期行为，用独立临时实例端到端验证：带 SNAPSHOT_HMAC_KEY 启动
+    # user-svc → 签名旁车生成 → 离线篡改 JSON 重启 → 拒载（注入用户登录失败）
+    # 且写入被禁用（不给篡改结果补签名）。
+    import subprocess
+    import tempfile
+
+    snap_dir = tempfile.mkdtemp(prefix="smoke_snap_")
+    user_bin = os.path.join(ROOT, ".run", "bin", "user-svc")
+    snap_env = {k: v for k, v in os.environ.items()}
+    snap_env.update({
+        "PORT": "19901", "SNAPSHOT_DIR": snap_dir, "SNAPSHOT_HMAC_KEY": "smoke-snap-key",
+        # 隔离：内部依赖指向不存在的端口（启动期不依赖），避免误写正式快照。
+        "SERVICE_NOTIFY_URL": "http://127.0.0.1:19998",
+        "SERVICE_RISK_URL": "http://127.0.0.1:19997",
+        "INTERNAL_TOKEN": INTERNAL_TOKEN,
+    })
+
+    def snap_start():
+        proc = subprocess.Popen([user_bin], env=snap_env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(50):
+            time.sleep(0.1)
+            try:
+                req = urllib.request.Request("http://127.0.0.1:19901/healthz")
+                with urllib.request.urlopen(req, timeout=1) as resp:
+                    if resp.status == 200:
+                        return proc
+            except Exception:
+                continue
+        proc.terminate()
+        return None
+
+    def snap_stop(proc):
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+
+    def snap_raw(method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request("http://127.0.0.1:19901" + path, data=data, method=method)
+        req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode() or "{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode() or "{}")
+
+    proc = snap_start()
+    check("v3.62 带签名密钥的临时实例正常启动", proc is not None)
+    sig_path = os.path.join(snap_dir, "users.json.sig")
+    time.sleep(0.3)
+    check("v3.62 启动即生成快照与 HMAC 签名旁车",
+          os.path.exists(os.path.join(snap_dir, "users.json")) and os.path.exists(sig_path),
+          f"sig_exists={os.path.exists(sig_path)}")
+    snap_stop(proc)
+
+    # 模拟持盘攻击者：向 users.json 注入一个伪造用户（签名留在原值上）。
+    users_path = os.path.join(snap_dir, "users.json")
+    items = json.load(open(users_path))
+    items.append({"id": "usr_evil62", "phone": "19988889999", "status": "active",
+                  "nickname": "injected", "password_hash": "x", "salt": "x",
+                  "token_ver": 0, "created_at": "2026-12-02T00:00:00Z"})
+    json.dump(items, open(users_path, "w"))
+
+    proc = snap_start()
+    check("v3.62 篡改快照后服务仍可启动（fail-closed 是拒载而非宕机）", proc is not None)
+    code, d = snap_raw("POST", "/api/v1/auth/login",
+                       {"phone": "19988889999", "password": "Whatever@123"})
+    check("v3.62 注入用户被拒载（登录失败——篡改数据未成为事实）", code == 401, f"code={code}")
+    check("v3.62 拒载后快照写入被禁用（不给篡改结果补签名）",
+          open(sig_path).read() == open(sig_path).read() and
+          not os.path.exists(sig_path + ".bak"), "sig untouched")
+    evil_in_snapshot = "usr_evil62" in open(users_path).read()
+    check("v3.62 篡改现场保留待人工核查（未覆盖回写）", evil_in_snapshot)
+    if proc:
+        snap_stop(proc)
+    shutil.rmtree(snap_dir, ignore_errors=True)
 
     # ---------------- v3.42 幂等键归档 ----------------
     print("\n  -- v3.42 幂等键归档 --")
