@@ -65,8 +65,13 @@ export default function Tickets() {
     if (!decisionTarget) return
     setBusy('decide')
     try {
-      await post(`/api/v1/appeals/${decisionTarget.id}/decision`, { decision, note: reviewNote.trim() })
-      toast('复核已提交', '结论已写入审计链并通知申诉人')
+      const out = await post<any>(`/api/v1/appeals/${decisionTarget.id}/decision`, { decision, note: reviewNote.trim() })
+      if (out?.second_review_required) {
+        // v3.47 双人复核：第一人的撤销意见只登记不生效，等第二名不同管理员确认。
+        toast('已登记你的撤销意见', '撤销原处置需要第二名不同管理员确认后才会生效')
+      } else {
+        toast('复核已提交', '结论已写入审计链并通知申诉人')
+      }
       setDecisionTarget(null); setReviewNote('')
       reload(); await load()
     } catch (e) { toast('复核失败', (e as Error).message, 'error') }
@@ -89,17 +94,28 @@ export default function Tickets() {
         <Card title={`待复核申诉 ${pending.length} 条`} className="mt-16" note="仅管理员可给出复核结论">
           {pending.length === 0 ? <Empty text="暂无待复核申诉" /> : (
             <div className="table-wrap"><table>
-              <thead><tr><th>申诉</th><th>会话</th><th>申诉人</th><th>理由</th><th>时间</th><th /></tr></thead>
-              <tbody>{pending.map((a) => (
+              <thead><tr><th>申诉</th><th>会话</th><th>申诉人</th><th>理由</th><th>时限</th><th>状态</th><th /></tr></thead>
+              <tbody>{pending.map((a) => {
+                const overdue = a.sla_due_at && new Date(a.sla_due_at) < new Date()
+                return (
                 <tr key={a.id}>
                   <td className="mono tiny">{a.id.slice(0, 18)}</td>
                   <td className="mono tiny">{a.session_id.slice(0, 18)}</td>
                   <td className="mono tiny">{a.user_id.slice(0, 16)}</td>
                   <td className="tiny">{a.reason}</td>
-                  <td className="tiny dim">{fmtTime(a.created_at)}</td>
+                  <td className={'tiny ' + (overdue ? '' : 'dim')}
+                    style={overdue ? { color: '#b45309' } : undefined}>
+                    {a.sla_due_at ? fmtTime(a.sla_due_at) + (overdue ? ' · 已超时' : ' 前') : '—'}
+                  </td>
+                  <td className="tiny">
+                    {a.first_reviewer
+                      ? <span style={{ color: '#b45309' }}>待第二确认（{a.first_reviewer.slice(0, 12)} 已提交撤销）</span>
+                      : a.alerted_at ? <span style={{ color: '#b45309' }}>已告警</span> : '—'}
+                  </td>
                   <td><button className="btn btn-sm btn-primary" onClick={() => { setDecisionTarget(a); setReviewNote('') }}>复核</button></td>
                 </tr>
-              ))}</tbody>
+                )
+              })}</tbody>
             </table></div>
           )}
         </Card>
@@ -134,6 +150,10 @@ export default function Tickets() {
                       tone={a.state === 'overturned' ? 'badge-ok' : a.state === 'upheld' ? 'badge-danger' : 'badge-warn'} />
                   </div>
                   <div className="small mt-8">{a.reason}</div>
+                  {a.state === 'pending' && a.first_reviewer &&
+                    <div className="tiny mt-8" style={{ color: '#b45309' }}>撤销类结论需两名不同管理员确认，当前已有 1 名管理员提交撤销</div>}
+                  {a.state === 'pending' && a.sla_due_at &&
+                    <div className="tiny dim mt-8">承诺复核时限：{fmtTime(a.sla_due_at)}；超时未复核平台会向管理员告警</div>}
                   {a.review_note && <div className="tiny dim mt-8">复核意见：{a.review_note}</div>}
                   <div className="tiny dim mt-8">{fmtTime(a.created_at)}</div>
                 </div>
@@ -182,6 +202,11 @@ export default function Tickets() {
             <button className="btn btn-primary" disabled={!!busy} onClick={() => decide('overturn')}>撤销原处置</button></>}>
           <div className="small muted" style={{ lineHeight: 2 }}>
             <div>会话：<span className="mono">{decisionTarget.session_id.slice(0, 24)}</span></div>
+            {decisionTarget.first_reviewer && (
+              <div style={{ color: '#b45309' }}>已有管理员 {decisionTarget.first_reviewer.slice(0, 12)} 提交撤销意见：
+                {decisionTarget.first_note ? `「${decisionTarget.first_note}」` : '（无补充说明）'}——
+                你的结论将直接生效：同意撤销则申诉通过，维持/不予受理则拒绝撤销。</div>
+            )}
             <div>申诉理由：{decisionTarget.reason}</div>
           </div>
           <div className="field mt-16"><label>复核意见（写入审计链并通知申诉人）</label>

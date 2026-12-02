@@ -223,6 +223,12 @@ export interface Appeal {
   review_note: string
   reviewed_at: string
   created_at: string
+  /** v3.47：复核承诺时限（受理 + SLA 小时数）；撤销类结论需两名不同管理员确认。 */
+  sla_due_at?: string
+  first_reviewer?: string
+  first_decision?: string
+  first_note?: string
+  alerted_at?: string
 }
 
 // 与 safety 工单的 confirmed「已确认违规」区分，预约状态用独立映射。

@@ -44,8 +44,9 @@ func TestInternalAdminsListsOnlyActiveAdmins(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("内部调用应成功，实际 %d：%s", code, raw)
 	}
-	if len(ids) != 1 || ids[0] != "usr_admin" {
-		t.Fatalf("应只包含管理员账号，实际 %v", ids)
+	// v3.47 起种子含两名管理员（usr_admin、usr_admin2）——双人复核的物理前提。
+	if len(ids) != 2 || ids[0] != "usr_admin" || ids[1] != "usr_admin2" {
+		t.Fatalf("应包含两名管理员账号，实际 %v", ids)
 	}
 	// 演示用户与服务者不是管理员，不能被广播打扰；手机号/姓名也不该出现在响应里。
 	if strings.Contains(raw, "usr_demo") || strings.Contains(raw, "usr_provider_demo") {
@@ -61,6 +62,12 @@ func TestInternalAdminsListsOnlyActiveAdmins(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("封禁管理员失败：%v", err)
+	}
+	if _, _, err := svc.users.Mutate("usr_admin2", func(u *shared.User) error {
+		u.Status = "banned"
+		return nil
+	}); err != nil {
+		t.Fatalf("封禁第二管理员失败：%v", err)
 	}
 	code, raw, ids = fetch()
 	if code != http.StatusOK || len(ids) != 0 {

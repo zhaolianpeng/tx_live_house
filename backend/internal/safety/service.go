@@ -263,6 +263,8 @@ func (s *Service) listTasks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) dashboard(w http.ResponseWriter, r *http.Request) {
+	// v3.47：巡查看板是管理员的高频触点，惰性检查申诉 SLA 超时。
+	s.checkSLABreaches(r)
 	pending, terminated := 0, 0
 	for _, c := range s.cases.List() {
 		if c.Decision == "pending" {

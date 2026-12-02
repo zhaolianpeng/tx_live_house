@@ -58,11 +58,15 @@ func (s *Service) seed() {
 	}
 	admin := newUserWithID("usr_admin", "13800000000", adminPW, "平台管理员", "admin")
 	admin.KYCStatus, admin.Adult = "verified", true
+	// v3.47 双人复核的前提：撤销安全处置需要两名不同管理员，一个管理员账号
+	// 永远凑不齐确认——第二个管理员不是冗余，是双人规则的物理前提。
+	admin2 := newUserWithID("usr_admin2", "13800000001", adminPW, "复核管理员", "admin")
+	admin2.KYCStatus, admin2.Adult = "verified", true
 	demo := newUserWithID("usr_demo", "13900000001", demoPW, "注册用户", "user")
 	demo.KYCStatus, demo.Adult, demo.BirthDate = "verified", true, "1990-06-07"
 	host := newUserWithID("usr_provider_demo", "13900000002", demoPW, "入驻服务者", "provider")
 	host.KYCStatus, host.Adult, host.BirthDate = "verified", true, "1992-03-12"
-	for _, u := range []shared.User{admin, demo, host} {
+	for _, u := range []shared.User{admin, admin2, demo, host} {
 		s.users.Put(u)
 	}
 	// 日志只说「口令来自环境变量还是内置默认」，绝不打印口令本身。
@@ -73,7 +77,7 @@ func (s *Service) seed() {
 	if os.Getenv("SEED_DEMO_PASSWORD") != "" {
 		demoPwSrc = "SEED_DEMO_PASSWORD"
 	}
-	log.Printf("[user] seeded accounts: admin/13800000000 (%s), demo/13900000001, provider/13900000002 (%s)",
+	log.Printf("[user] seeded accounts: admin/13800000000, admin2/13800000001 (%s), demo/13900000001, provider/13900000002 (%s)",
 		adminSrc, demoPwSrc)
 }
 

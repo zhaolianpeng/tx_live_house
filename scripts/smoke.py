@@ -321,6 +321,11 @@ def main():
     admin_token = adm.get("data", {}).get("token", "")
     check("管理员登录", code == 200 and bool(admin_token))
 
+    # v3.47 双人复核的前提：第二名管理员（撤销安全处置需要两名不同管理员确认）。
+    code, adm2 = call("POST", "/api/v1/auth/login", {"phone": "13800000001", "password": ADMIN_PW})
+    admin2_token = adm2.get("data", {}).get("token", "")
+    check("第二名管理员登录（双人复核前提）", code == 200 and bool(admin2_token))
+
     code, pl = call("GET", "/api/v1/providers")
     items = pl.get("data", {}).get("items", [])
     check("匿名浏览已审核服务者", code == 200 and len(items) == 3, f"{len(items)} 个")
@@ -1026,9 +1031,20 @@ def main():
     code, all_ap = call("GET", "/api/v1/appeals?scope=all", token=admin_token)
     check("管理员可见全部申诉", code == 200 and any(
         x["id"] == ap_id for x in all_ap.get("data", {}).get("items", [])))
-    code, decided = call("POST", f"/api/v1/appeals/{ap_id}/decision",
-                         {"decision": "overturn", "note": "复核后撤销原处置"}, admin_token)
-    check("管理员人工复核申诉", code == 200 and decided.get("data", {}).get("state") == "overturned")
+    # v3.47 双人复核：撤销原处置需要两名不同管理员都提交 overturn 才生效。
+    code, ov1 = call("POST", f"/api/v1/appeals/{ap_id}/decision",
+                     {"decision": "overturn", "note": "复核后撤销原处置"}, admin_token)
+    check("管理员第一撤销意见只登记（不生效）", code == 200
+          and ov1.get("data", {}).get("second_review_required") is True
+          and (ov1.get("data", {}).get("appeal") or {}).get("state") == "pending",
+          f"code={code} {ov1.get('message')}")
+    code, same_ov = call("POST", f"/api/v1/appeals/{ap_id}/decision",
+                         {"decision": "overturn"}, admin_token)
+    check("同一管理员不能重复提交撤销（双人规则）", code == 409, f"code={code}")
+    code, ov2 = call("POST", f"/api/v1/appeals/{ap_id}/decision",
+                     {"decision": "overturn", "note": "同意撤销"}, admin2_token)
+    check("第二名管理员确认后撤销生效", code == 200 and ov2.get("data", {}).get("state") == "overturned",
+          f"code={code} {ov2.get('message')}")
     code, dup_dec = call("POST", f"/api/v1/appeals/{ap_id}/decision",
                          {"decision": "uphold"}, admin_token)
     check("申诉不可重复复核", code == 409)
@@ -1037,6 +1053,38 @@ def main():
           for n in notices.get("data", {}).get("items", [])))
     code, dash3 = call("GET", "/api/v1/admin/dashboard", token=admin_token)
     check("管理看板聚合申诉指标", "appeal_total" in dash3.get("data", {}).get("safety", {}))
+
+    # ---------------- v3.47 申诉 SLA 与双人复核 ----------------
+    print("\n  -- v3.47 申诉 SLA 与双人复核 --")
+
+    # SLA：受理即落承诺时限（默认 72 小时，申诉人与管理端两端可见）。
+    # 前一条申诉已被双人复核撤销（终局），同一会话可以再次申诉。
+    code, ap47 = call("POST", "/api/v1/appeals", {
+        "session_id": sid3, "reason": "对撤销复核结论仍有异议，申请再次人工说明",
+    }, demo_token)
+    ap47_id = ap47.get("data", {}).get("id", "")
+    check("v3.47 受理即落复核承诺时限", code == 201 and bool(ap47.get("data", {}).get("sla_due_at")),
+          f"code={code}")
+    code, mine47 = call("GET", "/api/v1/appeals", token=demo_token)
+    check("v3.47 申诉人可见承诺时限与进度", code == 200 and any(
+        x.get("id") == ap47_id and x.get("sla_due_at")
+        for x in mine47.get("data", {}).get("items", [])))
+
+    # 超时告警依赖真实超时数据（72h 等不了）：惰性检查挂在管理员触点上，
+    # 幂等告警逻辑由单测钉住；冒烟验证触点与 SLA 配置下发。
+    code, list47 = call("GET", "/api/v1/appeals?scope=all", token=admin_token)
+    check("v3.47 管理员列表下发 SLA 配置", code == 200
+          and int(list47.get("data", {}).get("sla_hours") or 0) == 72,
+          f"sla_hours={list47.get('data', {}).get('sla_hours')}")
+    code, dash47 = call("GET", "/api/v1/admin/dashboard", token=admin_token)
+    check("v3.47 巡查看板挂载 SLA 检查", code == 200, f"code={code}")
+
+    # 保守方向的结论（维持 / 不予受理）单人即生效——双人规则只加在「撤销」上。
+    code, up47 = call("POST", f"/api/v1/appeals/{ap47_id}/decision",
+                      {"decision": "dismiss", "note": "复核维持原处置"}, admin_token)
+    check("v3.47 保守方向结论单人即生效", code == 200 and up47.get("data", {}).get("state") == "rejected",
+          f"code={code}")
+
     code, chain3 = call("GET", "/api/v1/risk/audit-verify", token=admin_token)
     check("v1.3 全链路后审计哈希链仍完整", code == 200
           and chain3.get("data", {}).get("valid") is True,

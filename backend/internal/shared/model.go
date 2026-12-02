@@ -294,6 +294,14 @@ type Appeal struct {
 	ReviewNote string `json:"review_note"`
 	ReviewedAt string `json:"reviewed_at"`
 	CreatedAt  string `json:"created_at"`
+	// v3.47 处置时效与双人复核：SLA 是对申诉人的承诺（超时主动告警全部管理员）；
+	// 撤销原处置推翻的是已生效的安全处置，必须两名不同管理员都提交才生效。
+	SLADueAt      string `json:"sla_due_at"`
+	FirstReviewer string `json:"first_reviewer,omitempty"`
+	FirstDecision string `json:"first_decision,omitempty"`
+	FirstNote     string `json:"first_note,omitempty"`
+	FirstAt       string `json:"first_at,omitempty"`
+	AlertedAt     string `json:"alerted_at,omitempty"`
 }
 
 func (a Availability) GetID() string { return a.ID }
