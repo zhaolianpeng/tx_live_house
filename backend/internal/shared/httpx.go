@@ -131,6 +131,17 @@ func Middleware(service string, next http.Handler) http.Handler {
 		}
 		ctx := context.WithValue(r.Context(), RequestIDKey, rid)
 		r = r.WithContext(ctx)
+		// v3.57 内网守卫（纵深防御第二层）：所有服务的 /internal/* 端点统一
+		// 校验 X-Internal-Token。第一层是网关不转发 /internal/*（入口剥离
+		// 伪造头并直接 403），这一层兜住「网关路由回归」与「服务端口被旁路
+		// 暴露」两种情形——v3.55/3.56 新增的消息/通知按 uid 读口让这层的
+		// 缺失从「理论风险」变成「一个查询参数就能拉走任意人的私聊」。
+		// 服务间调用方（shared.Post / GetAs）恒带令牌，不受影响。
+		if strings.HasPrefix(r.URL.Path, "/internal/") && !internalGuardExempt(r.URL.Path) && !IsInternal(r) {
+			log.Printf("[%s] blocked internal access without token: %s %s rid=%s", service, r.Method, RedactPath(r.URL.Path), rid)
+			Fail(w, r, http.StatusForbidden, "内部端点仅限服务间调用")
+			return
+		}
 		defer func() {
 			if rec := recover(); rec != nil {
 				log.Printf("[%s] panic rid=%s err=%v\n%s", service, rid, rec, debug.Stack())
@@ -140,6 +151,17 @@ func Middleware(service string, next http.Handler) http.Handler {
 		}()
 		next.ServeHTTP(w, r)
 	})
+}
+
+// internalGuardExempt 判断内网端点是否豁免内网令牌校验：
+// 清单里只有「调用方是外部系统、由各自的强鉴权（而非内网令牌）保证真实性」
+// 的端点——/internal/payments/callback 由支付机构的 HMAC 签名
+// （ts.nonce.body 覆盖、时间戳窗口、nonce 防重放，v2.8）鉴权。
+// 新增豁免必须有同等级的独立鉴权模型，且要在本注释里写明是谁、凭什么。
+func internalGuardExempt(path string) bool {
+	// 精确匹配：不允许相邻路径搭车（/internal/payments/callback/replay
+	// 这类变体必须照常过内网令牌校验）。
+	return path == "/internal/payments/callback"
 }
 
 func ListenAndServe(service string, mux *http.ServeMux) {

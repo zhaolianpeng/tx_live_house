@@ -43,6 +43,7 @@ SAFETY_BASE = os.environ.get("SAFETY_BASE", "http://127.0.0.1:18105")
 RISK_BASE = os.environ.get("RISK_BASE", "http://127.0.0.1:18107")
 # 摘要加密状态同样只在内部端点（v3.11），冒烟直连 user-svc。
 USER_BASE = os.environ.get("USER_BASE", "http://127.0.0.1:18101")
+NOTIFY_BASE = os.environ.get("NOTIFY_BASE", "http://127.0.0.1:18108")
 INTERNAL_TOKEN = os.environ.get("INTERNAL_TOKEN", "liveplatform-internal-token")
 # v3.17：种子账号口令可由环境变量覆盖（user-svc 的 SEED_* 同名变量）。
 # 冒烟必须跟着变，否则一台「改过默认口令」的实例会被误判成"登录全挂"。
@@ -1718,7 +1719,8 @@ def main():
             "X-Pay-Timestamp": ts, "X-Pay-Nonce": nonce, "X-Pay-Signature": sig})
 
     code, ord8 = call_abs(BILLING_BASE, "POST", "/internal/orders", {
-        "session_id": sid3, "user_id": demo_uid, "provider_id": "prv_001", "amount_fen": 6000})
+        "session_id": sid3, "user_id": demo_uid, "provider_id": "prv_001", "amount_fen": 6000},
+        None, {"X-Internal-Token": INTERNAL_TOKEN})
     oid8 = ord8.get("data", {}).get("id", "")
     check("回调测试订单创建（冻结待支付）", code == 201 and bool(oid8))
 
@@ -1780,10 +1782,10 @@ def main():
 
     # ③ 结算幂等：session-svc 的资金任务会重投，重复投递不得重复加账。
     code, st1 = call_abs(BILLING_BASE, "POST", f"/internal/orders/{oid8}/settle",
-                         {"amount_fen": 6000, "minutes": 10})
+                         {"amount_fen": 6000, "minutes": 10}, None, internal_hdr)
     check("内部结算端点可用（重投的正常路径）", code == 200)
     code, st2 = call_abs(BILLING_BASE, "POST", f"/internal/orders/{oid8}/settle",
-                         {"amount_fen": 6000, "minutes": 10})
+                         {"amount_fen": 6000, "minutes": 10}, None, internal_hdr)
     check("重复结算返回幂等成功", code == 200 and st2.get("data", {}).get("idempotent") is True)
     code, bills9 = call("GET", "/api/v1/bills", token=demo_token)
     fees9 = [x for x in bills9.get("data", {}).get("ledger", [])
@@ -1797,7 +1799,8 @@ def main():
 
     # ⑤ 退款幂等：同一笔钱重投只能退一次。
     code, ord9 = call_abs(BILLING_BASE, "POST", "/internal/orders", {
-        "session_id": sid3, "user_id": demo_uid, "provider_id": "prv_001", "amount_fen": 3000})
+        "session_id": sid3, "user_id": demo_uid, "provider_id": "prv_001", "amount_fen": 3000},
+        None, internal_hdr)
     oid9 = ord9.get("data", {}).get("id", "")
     code, _ = pay_cb({"order_id": oid9, "trade_no": "trade_v29_001", "amount_fen": 3000,
                       "status": "paid", "channel": "wechat_pay"})
@@ -3737,7 +3740,8 @@ def main():
     stamp26 = "%d" % (int(time.time()) % 100000)
     local_trade = "smoke_t326_" + stamp26
     code, ord26 = call_abs(BILLING_BASE, "POST", "/internal/orders", {
-        "session_id": sid3, "user_id": demo_uid, "provider_id": "prv_001", "amount_fen": 6000})
+        "session_id": sid3, "user_id": demo_uid, "provider_id": "prv_001", "amount_fen": 6000},
+        None, {"X-Internal-Token": INTERNAL_TOKEN})
     oid26 = ord26.get("data", {}).get("id", "")
     check("v3.26 对账用订单创建（冻结待支付）", code == 201 and bool(oid26))
     code, _ = pay_cb({"order_id": oid26, "trade_no": local_trade, "amount_fen": 6000,
@@ -3792,7 +3796,8 @@ def main():
     # 同时准备一笔「收款日期是昨天」的订单：它属于昨天的批次，不该出现在今天的缺失里。
     yd_trade = "smoke_yd_" + stamp26
     code, ord_yd = call_abs(BILLING_BASE, "POST", "/internal/orders", {
-        "session_id": sid3, "user_id": demo_uid, "provider_id": "prv_001", "amount_fen": 4200})
+        "session_id": sid3, "user_id": demo_uid, "provider_id": "prv_001", "amount_fen": 4200},
+        None, {"X-Internal-Token": INTERNAL_TOKEN})
     oid_yd = ord_yd.get("data", {}).get("id", "")
     yday_at = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d") + "T23:40:00+08:00"
     code, _ = pay_cb({"order_id": oid_yd, "trade_no": yd_trade, "amount_fen": 4200,
@@ -3921,7 +3926,8 @@ def main():
     d2 = (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%d")
     fd_trade = "smoke_fd_" + stamp26
     code, ord28 = call_abs(BILLING_BASE, "POST", "/internal/orders", {
-        "session_id": sid3, "user_id": demo_uid, "provider_id": "prv_001", "amount_fen": 2600})
+        "session_id": sid3, "user_id": demo_uid, "provider_id": "prv_001", "amount_fen": 2600},
+        None, {"X-Internal-Token": INTERNAL_TOKEN})
     oid28 = ord28.get("data", {}).get("id", "")
     code, _ = pay_cb({"order_id": oid28, "trade_no": fd_trade, "amount_fen": 2600,
                       "status": "paid", "channel": "wechat_pay",
@@ -4527,6 +4533,24 @@ def main():
     check("v3.56 blocked 消息在副本中对端脱敏、approved 原文可见",
           not blocked_leak and approved_ok,
           f"leak={len(blocked_leak)} approved={approved_ok}")
+
+    # ---------------- v3.57 内网守卫（纵深防御第二层） ----------------
+    print("\n  -- v3.57 内网守卫 --")
+    # 第一层：网关不转发 /internal/*——新增的按 uid 读口（消息/通知）尤其关键，
+    # 网关一旦放行，一个查询参数就能拉走任意人的私聊。
+    code, d = call("GET", "/internal/messages?uid=usr_demo")
+    check("v3.57 网关拦截内网消息读口", code == 403, f"code={code}")
+    code, d = call("GET", "/internal/notifications?uid=usr_demo")
+    check("v3.57 网关拦截内网通知读口", code == 403, f"code={code}")
+    code, d = call("GET", "/internal/audit-log")
+    check("v3.57 网关拦截审计链读口", code == 403, f"code={code}")
+    # 第二层：服务端口旁路直连（绕过网关）也必须持有效内网令牌。
+    code, d = call_abs(SESSION_BASE, "GET", "/internal/messages?uid=usr_demo")
+    check("v3.57 直连 session 无令牌 403", code == 403, f"code={code}")
+    code, d = call_abs(NOTIFY_BASE, "GET", "/internal/notifications?uid=usr_demo")
+    check("v3.57 直连 notify 无令牌 403", code == 403, f"code={code}")
+    code, d = call_abs(USER_BASE, "GET", "/internal/auth/password-sealing", None, None, internal_hdr)
+    check("v3.57 直连带令牌仍放行（服务间调用不受影响）", code == 200, f"code={code}")
 
     # ---------------- v3.42 幂等键归档 ----------------
     print("\n  -- v3.42 幂等键归档 --")
