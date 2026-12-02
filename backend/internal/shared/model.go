@@ -704,7 +704,7 @@ type Review struct {
 	ProviderID  string `json:"provider_id"`
 	Rating      int    `json:"rating"`
 	Comment     string `json:"comment"`
-	State       string `json:"state"` // pending / approved / rejected
+	State       string `json:"state"` // pending / approved / rejected / withdrawn
 	Moderator   string `json:"moderator"`
 	ModeratedAt string `json:"moderated_at"`
 	CreatedAt   string `json:"created_at"`
@@ -712,6 +712,10 @@ type Review struct {
 	// 处置权留给人工审核）。嫌疑评价在审核队列中优先展示。
 	Suspect       bool   `json:"suspect,omitempty"`
 	SuspectReason string `json:"suspect_reason,omitempty"`
+	// v3.54 用户撤回/删除评价的时间。withdrawn 是终态：公开列表不再出现、
+	// 不计入评分，但本体保留（state + 时间戳）——刷分识别仍统计它，
+	// 「删评重刷」不能洗白历史。
+	WithdrawnAt string `json:"withdrawn_at,omitempty"`
 }
 
 func (r Review) GetID() string { return r.ID }

@@ -4423,6 +4423,41 @@ def main():
     check("v3.41 快照不泄露密钥本身", "liveplatform-dev-pay-secret" not in body41
           and "secret" not in json.dumps(pay41.get("key_ids") or []), body41[:160])
 
+    # ---------------- v3.54 评价的撤回与删除（删除权在 UGC 上的落地） ----------------
+    print("\n  -- v3.54 评价撤回与删除 --")
+    rv54_id = (rv46.get("id") or "") if isinstance(rv46, dict) else ""
+    code, d = call("GET", "/api/v1/reviews", token=demo_token)
+    rev54 = next((x for x in d.get("data", {}).get("items", [])
+                  if x.get("id") == rv54_id and x.get("state") == "approved"), None)
+    check("v3.54 待删除评价就绪（v3.46 已审核通过）", rev54 is not None)
+
+    # 匿名与他人的撤回一律拒绝；本人删除生效。
+    code, d = call("POST", f"/api/v1/reviews/{rv54_id}/withdraw")
+    check("v3.54 匿名删除被拒", code in (401, 403), f"code={code}")
+    code, d = call("POST", f"/api/v1/reviews/{rv54_id}/withdraw", token=host_token)
+    check("v3.54 他人（服务者视角）删除被拒", code in (403, 404), f"code={code}")
+
+    prv54 = (rev54 or {}).get("provider_id", "prv_001")
+    code, d = call("GET", f"/api/v1/providers/{prv54}", token=demo_token)
+    rating_before = (d.get("data", {}).get("rating"), d.get("data", {}).get("rating_count"))
+    code, d = call("POST", f"/api/v1/reviews/{rv54_id}/withdraw", token=demo_token)
+    check("v3.54 本人删除评价生效", code == 200
+          and d.get("data", {}).get("withdrawn") is True, f"code={code}")
+
+    # 公开列表不再出现；评分同步回落；本体软删保留（v3.46 刷分识别仍统计）。
+    code, d = call("GET", "/api/v1/reviews", token=demo_token)
+    check("v3.54 公开列表不再含已删除评价", code == 200
+          and all(x.get("id") != rv54_id for x in d.get("data", {}).get("items", [])))
+    code, d = call("GET", f"/api/v1/providers/{prv54}", token=demo_token)
+    rating_after = (d.get("data", {}).get("rating"), d.get("data", {}).get("rating_count"))
+    check("v3.54 评分随删除同步重算", rating_after != rating_before
+          or rating_after[1] == 0, f"before={rating_before} after={rating_after}")
+
+    # 幂等：重复删除 200 already=true，不是报错。
+    code, d = call("POST", f"/api/v1/reviews/{rv54_id}/withdraw", token=demo_token)
+    check("v3.54 重复删除幂等（already=true）", code == 200
+          and d.get("data", {}).get("already") is True, f"code={code}")
+
     # ---------------- v3.42 幂等键归档 ----------------
     print("\n  -- v3.42 幂等键归档 --")
 

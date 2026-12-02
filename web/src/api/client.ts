@@ -102,7 +102,7 @@ export interface Review {
   provider_id: string
   rating: number
   comment: string
-  state: 'pending' | 'approved' | 'rejected'
+  state: 'pending' | 'approved' | 'rejected' | 'withdrawn'
   moderator: string
   moderated_at: string
   created_at: string
@@ -506,6 +506,7 @@ export const stateName: Record<string, string> = {
   created: '待开始', active: '进行中', ended: '已结束', terminated: '已强制断流',
   pending: '待处理', approved: '已通过', verified: '已认证', unverified: '未认证',
   frozen: '已冻结', paid: '已支付', settled: '已结算', refunded: '已退款',
+  withdrawn: '已删除',
   auto_terminated: '自动断流', confirmed: '已确认违规', dismissed: '已排除', reserved: '已预约',
   // 角色分离链路
   live: '开播中 · 可邀请', busy: '连线中', closed: '已关播',

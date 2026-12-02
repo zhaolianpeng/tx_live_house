@@ -180,6 +180,20 @@ export default function Account() {
     finally { setBusy('') }
   }
 
+  // v3.54 删除自己的评价：pending 撤回直接消失；approved 删除后公开列表
+  // 立即移除且服务者评分同步重算。删除不可撤销（评价是主观表达，
+  // 不是交易记录——订单与会话才是）。
+  async function withdrawReview(id: string) {
+    if (!window.confirm('确定删除这条评价吗？删除后将从公开主页移除并不再计入评分，此操作不可撤销。')) return
+    setBusy('rv-' + id)
+    try {
+      await post(`/api/v1/reviews/${id}/withdraw`, {})
+      toast('评价已删除', '已从公开主页移除并不再计入评分')
+      await load()
+    } catch (e) { toast('删除失败', (e as Error).message, 'error') }
+    finally { setBusy('') }
+  }
+
   // v3.7 修改密码：旧口令由服务端校验（与登录共用守卫），新口令过弱口令检查。
   // 成功后服务端返回一枚新 token，本设备立即切换登录态；旧口令立即失效。
   const [oldPass, setOldPass] = useState('')
@@ -559,7 +573,16 @@ export default function Account() {
                 <div className="review-item" key={r.id}>
                   <div className="spread">
                     <span className="stars-mini">{'★'.repeat(r.rating)}{'☆'.repeat(5 - r.rating)}</span>
-                    <Badge text={stateName[r.state] || r.state} tone={stateBadge(r.state)} />
+                    <span>
+                      <Badge text={stateName[r.state] || r.state} tone={stateBadge(r.state)} />
+                      {r.state !== 'withdrawn' && (
+                        <button className="btn btn-sm mt-8" style={{ marginLeft: 8 }}
+                          disabled={busy === 'rv-' + r.id}
+                          onClick={() => withdrawReview(r.id)}>
+                          {busy === 'rv-' + r.id ? '删除中…' : '删除'}
+                        </button>
+                      )}
+                    </span>
                   </div>
                   <div className="small mt-8">{r.comment || '（未填写文字评价）'}</div>
                 </div>

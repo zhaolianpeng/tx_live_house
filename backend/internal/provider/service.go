@@ -80,6 +80,8 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/reviews/mine", s.myReviews)
 	mux.HandleFunc("GET /api/v1/reviews/pending", s.pendingReviews)
 	mux.HandleFunc("POST /api/v1/reviews/{id}/moderate", s.moderateReview)
+	// v3.54 评价的撤回与删除：本人终态操作，approved 撤回后评分即时重算。
+	mux.HandleFunc("POST /api/v1/reviews/{id}/withdraw", s.withdrawReview)
 	mux.HandleFunc("GET /api/v1/favorites", s.listFavorites)
 	mux.HandleFunc("POST /api/v1/favorites", s.addFavorite)
 	mux.HandleFunc("POST /api/v1/favorites/{id}/remove", s.removeFavorite)
