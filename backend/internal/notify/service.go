@@ -33,6 +33,9 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /internal/notifications", s.listAll)
 	mux.HandleFunc("GET /api/v1/notifications", s.listMine)
 	mux.HandleFunc("POST /api/v1/notifications/read", s.markRead)
+	// v3.58 站内信生命周期：删除权在通知上的落地（清空已读 / 单条删除）。
+	mux.HandleFunc("POST /api/v1/notifications/clear-read", s.clearRead)
+	mux.HandleFunc("POST /api/v1/notifications/{id}/delete", s.deleteOne)
 	// v3.30 用户触达：渠道偏好与逐渠道投递结果（本人可读）。
 	mux.HandleFunc("GET /api/v1/notifications/preferences", s.getPreferences)
 	mux.HandleFunc("POST /api/v1/notifications/preferences", s.putPreferences)

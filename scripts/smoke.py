@@ -4552,6 +4552,37 @@ def main():
     code, d = call_abs(USER_BASE, "GET", "/internal/auth/password-sealing", None, None, internal_hdr)
     check("v3.57 直连带令牌仍放行（服务间调用不受影响）", code == 200, f"code={code}")
 
+    # ---------------- v3.58 站内信生命周期（删除权在通知上的落地） ----------------
+    print("\n  -- v3.58 站内信生命周期 --")
+    # demo 用户：先标一条已读，未读保留。
+    code, d = call("GET", "/api/v1/notifications", token=demo_token)
+    items58 = d.get("data", {}).get("items", [])
+    check("v3.58 demo 用户有待处理通知", len(items58) >= 1, f"n={len(items58)}")
+    if items58:
+        first58 = items58[0]["id"]
+        call("POST", "/api/v1/notifications/read", {"ids": [first58]}, token=demo_token)
+        # 匿名不可清空。
+        code, d = call("POST", "/api/v1/notifications/clear-read")
+        check("v3.58 匿名清空被拒", code == 401, f"code={code}")
+        # 管理员视角（运营全量视图）拒绝批量删除。
+        code, d = call("POST", "/api/v1/notifications/clear-read", token=admin_token)
+        check("v3.58 管理员批量删除被拒（运营视图非本人视角）", code == 403, f"code={code}")
+        # 本人清空已读：已读消失、未读保留。
+        code, d = call("POST", "/api/v1/notifications/clear-read", token=demo_token)
+        cleared58 = d.get("data", {}).get("cleared", 0)
+        check("v3.58 清空已读生效", code == 200 and cleared58 >= 1, f"cleared={cleared58}")
+        code, d = call("GET", "/api/v1/notifications", token=demo_token)
+        left58 = d.get("data", {}).get("items", [])
+        check("v3.58 已读消失且未读保留", all(x["id"] != first58 for x in left58))
+        # 单条删除：他人通知与不存在同口径 404；本人未读可删（删除权不区分已读）。
+        code, d = call("POST", f"/api/v1/notifications/{first58}/delete", token=demo_token)
+        check("v3.58 删除不存在的通知 404", code == 404, f"code={code}")
+        if left58:
+            del58 = left58[0]["id"]
+            code, d = call("POST", f"/api/v1/notifications/{del58}/delete", token=demo_token)
+            check("v3.58 单条删除未读通知生效（删除权不区分已读）", code == 200
+                  and d.get("data", {}).get("deleted") is True, f"code={code}")
+
     # ---------------- v3.42 幂等键归档 ----------------
     print("\n  -- v3.42 幂等键归档 --")
 

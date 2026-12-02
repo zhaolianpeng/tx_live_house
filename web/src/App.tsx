@@ -218,10 +218,35 @@ export default function App() {
       {inboxOpen && (
         <Modal title="站内信" onClose={() => setInboxOpen(false)}>
           {notifications.length === 0 ? <Empty text="暂无消息" /> : (
-            <div className="table-wrap"><table><thead><tr><th>标题</th><th>内容</th><th>时间</th></tr></thead>
-              <tbody>{notifications.map((n) => (
-                <tr key={n.id}><td><strong>{n.title}</strong></td><td>{n.body}</td><td>{fmtTime(n.created_at)}</td></tr>
-              ))}</tbody></table></div>
+            <>
+              <div className="spread mb-8">
+                <span className="tiny dim">删除不可撤销；删除安全告警等于主动放弃知情，请谨慎操作</span>
+                <button className="btn btn-sm"
+                  onClick={async () => {
+                    const readIds = notifications.filter((n) => n.read)
+                    if (!readIds.length) { toast('没有已读消息', '未读消息不会被清空，删除前请先阅读', 'error'); return }
+                    if (!window.confirm(`确定清空 ${readIds.length} 条已读消息吗？删除不可撤销。`)) return
+                    const out = await post<{ cleared: number }>('/api/v1/notifications/clear-read', {}).catch(() => null)
+                    if (out) {
+                      setNotifications((list) => list.filter((n) => !n.read))
+                      toast('已清空', `删除了 ${out.cleared} 条已读消息`, 'ok')
+                    } else toast('操作失败', '请稍后重试', 'error')
+                  }}>清空已读</button>
+              </div>
+              <div className="table-wrap"><table><thead><tr><th>标题</th><th>内容</th><th>时间</th><th></th></tr></thead>
+                <tbody>{notifications.map((n) => (
+                  <tr key={n.id}>
+                    <td><strong>{n.title}</strong></td><td>{n.body}</td><td>{fmtTime(n.created_at)}</td>
+                    <td><button className="btn btn-sm" title="删除这条消息"
+                      onClick={async () => {
+                        if (!window.confirm('确定删除这条消息吗？删除不可撤销。')) return
+                        const okRes = await post<{ deleted: boolean }>(`/api/v1/notifications/${n.id}/delete`, {}).catch(() => null)
+                        if (okRes) setNotifications((list) => list.filter((x) => x.id !== n.id))
+                        else toast('删除失败', '请稍后重试', 'error')
+                      }}>删除</button></td>
+                  </tr>
+                ))}</tbody></table></div>
+            </>
           )}
         </Modal>
       )}
