@@ -79,6 +79,10 @@ type Provider struct {
 	ReviewStatus  string  `json:"review_status"`
 	Online        bool    `json:"online"`
 	Rating        float64 `json:"rating"`
+	// v3.46 评分可信度：Rating 是贝叶斯平滑后的展示值（抗少量刷分虚高），
+	// RatingCount 是计入评分的已审核评价条数——前端必须一起展示，
+	// 「4.9 分」和「4.9 分 · 32 条评价」的可信度完全不同。
+	RatingCount   int     `json:"rating_count"`
 	RatePerMinFen int     `json:"rate_per_min_fen"`
 	TotalSessions int     `json:"total_sessions"`
 	CreatedAt     string  `json:"created_at"`
@@ -693,6 +697,10 @@ type Review struct {
 	Moderator   string `json:"moderator"`
 	ModeratedAt string `json:"moderated_at"`
 	CreatedAt   string `json:"created_at"`
+	// v3.46 刷分嫌疑识别：命中信号时打标（不自动处置——判据没有因果，
+	// 处置权留给人工审核）。嫌疑评价在审核队列中优先展示。
+	Suspect       bool   `json:"suspect,omitempty"`
+	SuspectReason string `json:"suspect_reason,omitempty"`
 }
 
 func (r Review) GetID() string { return r.ID }

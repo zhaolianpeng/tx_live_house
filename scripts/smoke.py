@@ -724,6 +724,49 @@ def main():
     code, mod2 = call("POST", f"/api/v1/reviews/{rev_id}/moderate", {"decision": "reject"}, admin_token)
     check("评价不可重复审核", code == 409)
 
+    # ---------------- v3.46 评分可信度（贝叶斯平滑 + 刷分嫌疑识别） ----------------
+    print("\n  -- v3.46 评分可信度 --")
+
+    # 造一个 1 分钟超短会话：「花一两分钟开会话打 5 星」正是最廉价的刷分形态
+    #（评价必须绑定真实会话，这条约束挡住了凭空刷分，挡不住低成本真实会话刷分）。
+    code, c46 = call("POST", "/api/v1/sessions", {"provider_id": "prv_001", "minutes": 1}, demo_token)
+    sid46 = (c46.get("data", {}).get("session") or {}).get("id", "")
+    check("v3.46 创建 1 分钟短会话", code == 201 and sid46 != "", f"code={code}")
+    code, ring46 = call("POST", f"/api/v1/sessions/{sid46}/call", {"ring_seconds": 5}, host_token)
+    check("v3.46 短会话呼叫发起", code == 201, f"code={code} {ring46.get('message')}")
+    sign_consent(sid46, demo_token)
+    code, ans46 = call("POST", f"/api/v1/sessions/{sid46}/call/answer", {}, demo_token)
+    check("v3.46 短会话接通", code == 200, f"code={code} {ans46.get('message')}")
+    code, end46 = call("POST", f"/api/v1/sessions/{sid46}/end", {}, demo_token)
+    check("v3.46 短会话结束", code == 200 and end46.get("data", {}).get("state") == "ended",
+          f"code={code}")
+
+    code, rev46 = call("POST", "/api/v1/reviews", {"session_id": sid46, "rating": 5}, demo_token)
+    rv46 = (rev46.get("data") or {}).get("review") or {}
+    check("v3.46 短会话满分命中刷分嫌疑（只打标不拦截）", code == 201
+          and rv46.get("suspect") is True
+          and rv46.get("suspect_reason") == "suspect:short-session-top-rating",
+          f"code={code} suspect={rv46.get('suspect')} reason={rv46.get('suspect_reason')}")
+
+    # 嫌疑评价在待审队列排首位——审核员的时间有限，风险高的先看。
+    code, pend46 = call("GET", "/api/v1/reviews/pending", token=admin_token)
+    items46 = pend46.get("data", {}).get("items", [])
+    check("v3.46 嫌疑评价在待审队列优先展示", code == 200 and len(items46) >= 1
+          and items46[0].get("id") == rv46.get("id") and items46[0].get("suspect") is True,
+          f"first={items46[0].get('id') if items46 else '∅'}")
+
+    # 打标不代审：放行与否仍由人工判断。审核通过后评分与条数一起重算下发——
+    # 平滑算法本身由单测钉住（2 条 5 星撑不起虚高 5.0），冒烟验证链路与口径。
+    code, mod46 = call("POST", f"/api/v1/reviews/{rv46.get('id')}/moderate",
+                       {"decision": "approve", "reason": "v3.46 冒烟（嫌疑已人工确认）"}, admin_token)
+    check("v3.46 嫌疑评价由人工审核决定放行", code == 200, f"code={code} {mod46.get('message')}")
+    code, prv46 = call("GET", "/api/v1/providers/prv_001")
+    d46 = prv46.get("data") or {}
+    check("v3.46 评分与条数同步下发（评价必须带条数才有可信度）", code == 200
+          and int(d46.get("rating_count") or 0) >= 1
+          and 0 < float(d46.get("rating") or 0) <= 5.0,
+          f"rating={d46.get('rating')} count={d46.get('rating_count')}")
+
     code, inv2 = call("POST", "/api/v1/invitations", {"broadcast_id": br_id, "minutes": 5}, demo_token)
     inv2d = inv2.get("data", {}).get("invitation", {})
     inv2_id, inv2_order = inv2d.get("id", ""), inv2d.get("order_id", "")

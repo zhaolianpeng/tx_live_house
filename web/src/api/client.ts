@@ -19,6 +19,8 @@ export interface Provider {
   review_status: string
   online: boolean
   rating: number
+  /** v3.46：计入评分的已审核评价条数（贝叶斯平滑后的展示值需带条数才有可信度）。 */
+  rating_count: number
   rate_per_min_fen: number
   total_sessions: number
   created_at: string
@@ -104,6 +106,9 @@ export interface Review {
   moderator: string
   moderated_at: string
   created_at: string
+  /** v3.46：刷分嫌疑标记（命中信号打标，处置留给人工审核）。 */
+  suspect?: boolean
+  suspect_reason?: string
 }
 
 export interface LiveBroadcastRow {

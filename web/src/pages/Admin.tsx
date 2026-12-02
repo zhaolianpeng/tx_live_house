@@ -506,6 +506,13 @@ function LivePatrol({ tick, toast }: { tick: number; toast: ToastFn }) {
                   <span className="stars-mini">{'★'.repeat(r.rating)}{'☆'.repeat(5 - r.rating)}</span>
                   <span className="tiny dim">{fmtTime(r.created_at)}</span>
                 </div>
+                {r.suspect && (
+                  <div className="tiny mt-8" style={{ color: '#b45309' }}>
+                    ⚠ 刷分嫌疑：{r.suspect_reason === 'suspect:short-session-top-rating' ? '短时长会话打满分'
+                      : r.suspect_reason === 'suspect:recent-top-rating-burst' ? '近期对同一服务者密集打满分' : r.suspect_reason}
+                    {' '}（仅提示，处置由你判断）
+                  </div>
+                )}
                 <div className="small mt-8">{r.comment || <span className="dim">（未填写文字评价）</span>}</div>
                 <div className="tiny dim mt-8 mono">会话 {r.session_id.slice(0, 18)} · 服务者 {r.provider_id}</div>
                 <div className="row mt-8">

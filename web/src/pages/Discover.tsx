@@ -209,7 +209,8 @@ export default function Discover() {
               <div className="provider-bio">{p.bio}</div>
               <div className="row mb-16">
                 <Badge text="资质已核验" tone="badge-info" />
-                <Badge text={'评分 ' + p.rating.toFixed(1)} tone="badge-purple" />
+                {/* v3.46：评分与条数一起展示——没有条数的评分可信度无从判断 */}
+                <Badge text={'评分 ' + p.rating.toFixed(1) + (p.rating_count > 0 ? ' · ' + p.rating_count + ' 条' : '')} tone="badge-purple" />
                 <span className="tiny dim">已服务 {p.total_sessions} 次</span>
                 <span className="price tiny">{fmtFen(p.rate_per_min_fen)} / 分钟</span>
               </div>
