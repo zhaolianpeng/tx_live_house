@@ -1,6 +1,8 @@
 package notify
 
 import (
+	"strings"
+
 	"log"
 	"net/http"
 
@@ -63,7 +65,19 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) listAll(w http.ResponseWriter, r *http.Request) {
+	// v3.55 导出覆盖面：支持 ?uid= 过滤——user 服务的导出聚合用它拉取
+	// 本人通知域。只应带内部调用头与明确的 uid；不给 uid 时保持全量
+	// （运维视角），过滤本身不区分匿名（内网端点由网关隔离，外部不可达）。
 	items := s.items.List()
+	if uid := strings.TrimSpace(r.URL.Query().Get("uid")); uid != "" {
+		filtered := make([]shared.Notification, 0, len(items))
+		for _, n := range items {
+			if n.UserID == uid {
+				filtered = append(filtered, n)
+			}
+		}
+		items = filtered
+	}
 	shared.OK(w, r, map[string]any{"items": items, "total": len(items)})
 }
 

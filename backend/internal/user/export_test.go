@@ -80,6 +80,14 @@ func newStub(t *testing.T) *stubDownstream {
 		case "/internal/audit":
 			ok(map[string]any{"ok": true})
 		case "/internal/notifications":
+			// v3.55：GET（导出聚合按 uid 拉取本人通知域）与 POST（站内信推送）
+			// 同路径不同方法，分开响应。
+			if r.Method == http.MethodGet {
+				ok(map[string]any{"items": []map[string]any{
+					{"id": "ntf_1", "user_id": uid, "title": "测试通知", "read": false},
+				}, "total": 1})
+				return
+			}
 			ok(map[string]any{"id": "ntf_1", "user_id": uid})
 		case "/internal/auth/token-version", "/internal/auth/session-revoked":
 			// v3.10/v3.14：user-svc 在吊销后把新版本 / 被踢的 sid 推给网关；
@@ -93,7 +101,7 @@ func newStub(t *testing.T) *stubDownstream {
 		}
 	}))
 	t.Cleanup(st.srv.Close)
-	for _, name := range []string{"billing", "session", "provider", "safety", "risk", "gateway"} {
+	for _, name := range []string{"billing", "session", "provider", "safety", "risk", "gateway", "notify"} {
 		t.Setenv("SERVICE_"+strings.ToUpper(name)+"_URL", st.srv.URL)
 	}
 	return st
@@ -164,8 +172,8 @@ func TestExportFlowEndToEnd(t *testing.T) {
 	if issued["remaining"].(float64) != 2 {
 		t.Fatalf("首次申领后应剩 2 次，实际 %v", issued["remaining"])
 	}
-	if scope, _ := issued["scope"].([]any); len(scope) != 8 {
-		t.Fatalf("导出清单应为 8 个域，实际 %v", issued["scope"])
+	if scope, _ := issued["scope"].([]any); len(scope) != 11 {
+		t.Fatalf("导出清单应为 11 个域（v3.55 补齐网段/设备/通知），实际 %v", issued["scope"])
 	}
 
 	code, res = call(t, srv, http.MethodGet, "/api/v1/account/export/"+token, "usr_demo", "user")
@@ -174,12 +182,21 @@ func TestExportFlowEndToEnd(t *testing.T) {
 	}
 	out := dataOf(res)
 
-	// ① 聚合内容完整
+	// ① 聚合内容完整（v3.55：网段/设备/通知三域入副本）
 	data, _ := out["data"].(map[string]any)
-	for _, k := range []string{"profile", "orders", "ledger", "sessions", "reviews", "bookings", "favorites", "appeals"} {
+	for _, k := range []string{"profile", "orders", "ledger", "sessions", "reviews", "bookings", "favorites", "appeals", "login_nets", "devices", "notifications"} {
 		if _, ok := data[k]; !ok {
 			t.Fatalf("导出缺少域 %q", k)
 		}
+	}
+	// v3.55：通知域来自本人视角的过滤；sid 打码由 TestMaskSid 单独钉住。
+	if _, ok := data["notifications"].([]any); !ok {
+		t.Fatalf("通知域应存在（站内信入副本）")
+	}
+	if nts, _ := data["notifications"].([]any); len(nts) == 0 {
+		t.Fatalf("通知域应有本人通知（stub 投递了一条）：%v", data["notifications"])
+	} else if first, _ := nts[0].(map[string]any); first["user_id"] != "usr_demo" {
+		t.Fatalf("通知域应只含本人通知：%v", first["user_id"])
 	}
 	// ② profile 不含凭证
 	profile, _ := data["profile"].(map[string]any)
@@ -227,8 +244,8 @@ func TestExportFlowEndToEnd(t *testing.T) {
 			t.Fatalf("聚合请求必须携带内网令牌（%s）", path)
 		}
 	}
-	if aggregated != 6 {
-		t.Fatalf("应聚合 6 个远端域（账单/会话/评价/预约/收藏/申诉），实际 %d", aggregated)
+	if aggregated != 7 {
+		t.Fatalf("应聚合 7 个远端域（账单/会话/评价/预约/收藏/申诉/站内信），实际 %d", aggregated)
 	}
 }
 

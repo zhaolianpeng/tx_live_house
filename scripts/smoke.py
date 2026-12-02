@@ -4458,6 +4458,53 @@ def main():
     check("v3.54 重复删除幂等（already=true）", code == 200
           and d.get("data", {}).get("already") is True, f"code={code}")
 
+    # ---------------- v3.55 导出覆盖面收口（可携带权完整性） ----------------
+    print("\n  -- v3.55 导出覆盖面收口 --")
+    # demo 的导出限额已被前面段落消耗，用新用户走完整路径产生三新域数据：
+    # 注册登录（设备行+网段行）→ 申请注销（站内信）→ 三因子撤销。
+    ex55_phone = "13920000005"
+    call("POST", "/api/v1/auth/register",
+         {"phone": ex55_phone, "password": "Export@42Qm", "nickname": "导出覆盖"})
+    code, d = call("POST", "/api/v1/auth/login",
+                   {"phone": ex55_phone, "password": "Export@42Qm"})
+    ex55_tok = d.get("data", {}).get("token", "")
+    check("v3.55 导出覆盖测试账号登录（产生设备/网段行）", code == 200 and bool(ex55_tok))
+    call("POST", "/api/v1/account/close", {"confirm_phone": ex55_phone}, ex55_tok)
+    call("POST", "/api/v1/auth/account-close/code",
+         {"phone": ex55_phone, "password": "Export@42Qm"})
+    ex55_sms = last_sms_code(ex55_phone, scene="account_close")
+    code, d = call("POST", "/api/v1/auth/account-close/cancel",
+                   {"phone": ex55_phone, "password": "Export@42Qm", "code": ex55_sms})
+    check("v3.55 注销撤销产生站内信", code == 200)
+    # 注销申请已轮换 token 版本（v3.50），撤销后必须重新登录。
+    code, d = call("POST", "/api/v1/auth/login",
+                   {"phone": ex55_phone, "password": "Export@42Qm"})
+    ex55_tok = d.get("data", {}).get("token", "")
+    check("v3.55 撤销后重新登录", code == 200 and bool(ex55_tok))
+
+    # 申领清单声明 11 个域（含 v3.55 新增的网段/设备/站内信）。
+    code, d = call("POST", "/api/v1/account/export", {}, ex55_tok)
+    e55_tok = d.get("data", {}).get("token", "")
+    scope55 = d.get("data", {}).get("scope", [])
+    check("v3.55 导出清单声明 11 个域", code in (200, 201)
+          and all(k in scope55 for k in ("login_nets", "devices", "notifications")),
+          f"code={code} scope={scope55}")
+    code, pack55 = call("GET", f"/api/v1/account/export/{e55_tok}", token=ex55_tok)
+    pd55 = pack55.get("data", {}).get("data", {})
+    check("v3.55 副本含登录网段域", code == 200 and isinstance(pd55.get("login_nets"), list)
+          and len(pd55.get("login_nets", [])) >= 1)
+    dev55 = pd55.get("devices", [])
+    check("v3.55 副本含设备域且 sid 打码", isinstance(dev55, list) and len(dev55) >= 1
+          and all(str(x.get("sid", "")).endswith("***") for x in dev55),
+          f"n={len(dev55)}")
+    nts55 = pd55.get("notifications", [])
+    check("v3.55 副本含站内信域（注销告知在内，非空）",
+          isinstance(nts55, list) and len(nts55) >= 1,
+          f"n={len(nts55)}")
+    # scope 声明与实际数据一致——多声明少交付等于虚假承诺。
+    check("v3.55 副本数据与 scope 声明一一对应", all(
+        k in pd55 for k in scope55), f"scope={scope55}")
+
     # ---------------- v3.42 幂等键归档 ----------------
     print("\n  -- v3.42 幂等键归档 --")
 

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -32,7 +33,9 @@ import (
 const exportNote = "本导出仅包含平台内与你本人相关的业务数据，不含密码、密码盐、证件号码、会话音视频内容或任何第三方信息。平台不保存可回放的私密录屏，因此导出中没有媒体文件。"
 
 // exportScope 是导出包含的域，同时作为响应里的清单供用户核对完整性。
-var exportScope = []string{"profile", "orders", "ledger", "sessions", "reviews", "bookings", "favorites", "appeals"}
+// v3.55 补齐登录网段、设备列表、站内信——v3.13/3.14 之后平台持有的
+// 个人数据不再游离在可携带权之外。
+var exportScope = []string{"profile", "orders", "ledger", "sessions", "reviews", "bookings", "favorites", "appeals", "login_nets", "devices", "notifications"}
 
 var (
 	errExportUsed  = errors.New("export ticket already used")
@@ -59,6 +62,9 @@ type (
 	}
 	exportAppeals struct {
 		Items []shared.Appeal `json:"items"`
+	}
+	exportNotifications struct {
+		Items []shared.Notification `json:"items"`
 	}
 )
 
@@ -358,22 +364,62 @@ func (s *Service) aggregate(ctx context.Context, u shared.User) (map[string]any,
 		return nil, nil, fmt.Errorf("申诉：%w", err)
 	}
 
+	// v3.55 导出覆盖面收口：登录网段、设备列表（sid 打码）、站内信。
+	// 网段与设备是本服务存储，直接读（v3.53 的保存期清理已先行，
+	// 导出的就是当前真实持有量——「平台有什么就带走什么」的诚实口径）。
+	nets := s.netsOf(uid)
+	loginNets := make([]map[string]any, 0, len(nets))
+	for _, n := range nets {
+		loginNets = append(loginNets, map[string]any{
+			"net": n.Net, "first_seen_at": n.FirstSeenAt.Format(time.RFC3339),
+			"last_seen_at": n.LastSeenAt.Format(time.RFC3339), "login_count": n.LoginCount,
+		})
+	}
+	rows := s.sessionsOf(uid)
+	devices := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		devices = append(devices, map[string]any{
+			// sid 打码：副本文件会离开服务器（本地 / 网盘 / 邮件），会话
+			// 标识符不给完整值——它不是登录凭证，但没必要跟着副本出门。
+			"sid": maskSid(row.ID), "device": row.Device, "net": row.Net,
+			"created_at":   row.CreatedAt.Format(time.RFC3339),
+			"last_seen_at": row.LastSeenAt.Format(time.RFC3339),
+			"revoked":      row.Revoked,
+		})
+	}
+	var notifs exportNotifications
+	if err := shared.GetAs(ctx, "notify", "/internal/notifications?uid="+url.QueryEscape(uid), uid, asRole, &notifs); err != nil {
+		return nil, nil, fmt.Errorf("站内信：%w", err)
+	}
+
 	data := map[string]any{
-		"profile":   u.ExportView(),
-		"orders":    bills.Orders,
-		"ledger":    ledger,
-		"sessions":  sessions.Items,
-		"reviews":   reviews.Items,
-		"bookings":  bookings.Items,
-		"favorites": favorites.Items,
-		"appeals":   appeals.Items,
+		"profile":       u.ExportView(),
+		"orders":        bills.Orders,
+		"ledger":        ledger,
+		"sessions":      sessions.Items,
+		"reviews":       reviews.Items,
+		"bookings":      bookings.Items,
+		"favorites":     favorites.Items,
+		"appeals":       appeals.Items,
+		"login_nets":    loginNets,
+		"devices":       devices,
+		"notifications": notifs.Items,
 	}
 	counts := map[string]int{
 		"orders": len(bills.Orders), "ledger": len(ledger), "sessions": len(sessions.Items),
 		"reviews": len(reviews.Items), "bookings": len(bookings.Items),
 		"favorites": len(favorites.Items), "appeals": len(appeals.Items),
+		"login_nets": len(loginNets), "devices": len(devices), "notifications": len(notifs.Items),
 	}
 	return data, counts, nil
+}
+
+// maskSid 会话标识打码：保留前 6 位足够用户对上设备列表，不外带完整值。
+func maskSid(id string) string {
+	if len(id) <= 6 {
+		return id + "***"
+	}
+	return id[:6] + "***"
 }
 
 // digestOf 对导出数据段求摘要，供用户离线校验副本未被改动。
