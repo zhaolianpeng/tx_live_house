@@ -37,7 +37,7 @@ func newAppealStub(t *testing.T) http.Handler {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/internal/sessions/"):
 			ok(map[string]any{
-				"id": strings.TrimPrefix(r.URL.Path, "/internal/sessions/"),
+				"id":      strings.TrimPrefix(r.URL.Path, "/internal/sessions/"),
 				"user_id": "usr_demo", "provider_user_id": "usr_provider_demo",
 				"state": "terminated",
 			})
