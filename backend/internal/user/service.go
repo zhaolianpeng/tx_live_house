@@ -34,6 +34,8 @@ type Service struct {
 	// v3.60 应急冻结：24h 窗口内的冻结次数记录（防滥用，见 emergency.go）。
 	freezeMu  sync.Mutex
 	freezeLog map[string][]time.Time
+	// v3.64 新设备冷却：设备首见登记（见 devicetrust.go）。
+	devTrust shared.Storer[deviceTrust]
 }
 
 type loginGuard struct {
@@ -52,6 +54,7 @@ func New() *Service {
 		waCreds:      shared.NewTable[shared.WebAuthnCred]("webauthn_creds"),
 		waChallenges: make(map[string]waChallenge),
 		freezeLog:    make(map[string][]time.Time),
+		devTrust:     shared.NewTable[deviceTrust]("device_trust"),
 	}
 	s.seed()
 	return s

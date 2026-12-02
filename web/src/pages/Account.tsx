@@ -490,7 +490,10 @@ export default function Account() {
       toast('导出已完成', `凭据有效期 ${Math.round(ticket.ttl_seconds / 60)} 分钟，已一次性使用`)
     } catch (e) {
       const msg = (e as Error).message || ''
-      if (msg.includes('step-up') || msg.includes('两步验证')) {
+      if ((e as Error & { data?: { device_cooldown?: boolean } }).data?.device_cooldown || msg.includes('止损窗口')) {
+        // v3.64 新设备冷却：被盗止损窗口，等冷却结束或换回常用设备，不是故障。
+        toast('新设备暂时不能导出', msg, 'error')
+      } else if (msg.includes('step-up') || msg.includes('两步验证')) {
         // 服务端 403（票据缺失 / 过期 / 换人）：清掉票据重新引导输入，而不是让用户卡死。
         setExportStepUp('')
         toast('需要重新验证动态码', msg, 'error')

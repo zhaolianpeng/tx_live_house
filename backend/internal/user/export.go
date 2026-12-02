@@ -105,6 +105,13 @@ func (s *Service) requestExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// v3.64 新设备冷却：未启用 MFA 的用户在陌生设备上不能立即导出全量数据。
+	// MFA 用户豁免——他们的导出已被上面的 step-up 票据闸门覆盖（动态码是
+	// 攻击者拿不到的第二因子，强于设备年龄信号），叠加只会惩罚正常换机用户。
+	if !u.MFAEnabled && !s.requireTrustedDevice(w, r, uid, "申领数据导出副本") {
+		return
+	}
+
 	var in struct {
 		Passphrase string `json:"passphrase"`
 	}

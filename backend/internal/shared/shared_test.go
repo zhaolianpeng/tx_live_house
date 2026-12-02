@@ -230,6 +230,11 @@ func TestValidateProductionConfig(t *testing.T) {
 		t.Fatalf("production mode accepted missing HSTS: %v", err)
 	}
 	t.Setenv("HSTS_MAX_AGE", "15552000")
+	// v3.64：新设备冷却窗生产必须 >= 24 小时。
+	if err := ValidateProductionConfig(); err == nil || !strings.Contains(err.Error(), "DEVICE_TRUST_COOLDOWN_HOURS") {
+		t.Fatalf("production mode accepted missing device cooldown: %v", err)
+	}
+	t.Setenv("DEVICE_TRUST_COOLDOWN_HOURS", "24")
 	if err := ValidateProductionConfig(); err != nil {
 		t.Fatalf("valid production config rejected: %v", err)
 	}

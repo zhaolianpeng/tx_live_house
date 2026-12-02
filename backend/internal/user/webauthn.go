@@ -115,6 +115,12 @@ func (s *Service) webauthnRegisterBegin(w http.ResponseWriter, r *http.Request) 
 		shared.Fail(w, r, http.StatusUnauthorized, "请先登录")
 		return
 	}
+	// v3.64 新设备冷却：绑定通行密钥是「把访问固化到一台设备」的动作，
+	// 盗号者拿到口令后最常见的第二步就是绑自己的 passkey——对所有用户
+	// 统一冷却（不豁免 MFA：绑定凭证没有 step-up 闸门可替代）。
+	if !s.requireTrustedDevice(w, r, uid, "绑定新的通行密钥") {
+		return
+	}
 	u, ok := s.users.Get(uid)
 	if !ok {
 		shared.Fail(w, r, http.StatusNotFound, "用户不存在")

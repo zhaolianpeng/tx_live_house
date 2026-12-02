@@ -108,6 +108,9 @@ func (s *Service) issueToken(u shared.User, r *http.Request) string {
 	sid := shared.NewID("dev")
 	ipMask := clientIPMask(r)
 	created := s.recordSession(sid, u.ID, uaHint(r.UserAgent()), ipMask)
+	// v3.64：设备首见登记（幂等，冷却窗不被重复登录重置）。放在 issueToken——
+	// 所有签发路径的唯一入口，漏一处就漏一台「新设备」。
+	s.registerDeviceTrust(u.ID, uaHint(r.UserAgent()))
 	if !created {
 		// sid 是随机生成的，撞主键几乎不可能；真发生了说明存储层有问题，
 		// 但 token 本身仍然有效（签名无关这张表），照常下发——

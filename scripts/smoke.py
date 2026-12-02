@@ -4970,6 +4970,83 @@ def main():
     check("v3.63 本地 http 不发 HSTS（生产守卫另行强制）",
           "strict-transport-security" not in h63)
 
+    # ---------------- v3.64 新设备冷却窗（被盗后的数据外流止损） ----------------
+    print("\n  -- v3.64 新设备冷却窗 --")
+
+    # 冷却在本地默认关闭（不打扰演示）；用独立临时实例（冷却=24h）端到端验证
+    # 启动期语义：陌生 UA 登录成功但导出/绑定 passkey 被冷却闸门拒绝。
+    dev_dir = tempfile.mkdtemp(prefix="smoke_dev_")
+    dev_env = {k: v for k, v in os.environ.items()}
+    dev_env.update({
+        "PORT": "19902", "SNAPSHOT_DIR": dev_dir, "SNAPSHOT_HMAC_KEY": "smoke-dev-key",
+        "DEVICE_TRUST_COOLDOWN_HOURS": "24",
+        "SERVICE_NOTIFY_URL": "http://127.0.0.1:19996",
+        "SERVICE_RISK_URL": "http://127.0.0.1:19995",
+        "INTERNAL_TOKEN": INTERNAL_TOKEN,
+    })
+    proc = subprocess.Popen([user_bin], env=dev_env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    up64 = False
+    for _ in range(50):
+        time.sleep(0.1)
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:19902/healthz", timeout=1) as resp:
+                up64 = resp.status == 200
+                if up64:
+                    break
+        except Exception:
+            continue
+    check("v3.64 冷却临时实例启动", up64)
+
+    def dev_raw(method, path, body=None, ua=None, uid=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request("http://127.0.0.1:19902" + path, data=data, method=method)
+        req.add_header("Content-Type", "application/json")
+        if ua:
+            req.add_header("User-Agent", ua)
+        if uid:
+            req.add_header("X-Gateway", "1")
+            req.add_header("X-User-ID", uid)
+            req.add_header("X-User-Role", "user")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode() or "{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode() or "{}")
+
+    dv_phone = "13940000001"
+    dev_raw("POST", "/api/v1/auth/register",
+            {"phone": dv_phone, "password": "DevCool@42Qm", "nickname": "冷却测试"},
+            ua="Mozilla/5.0 (smoke) Chrome/120.0 Safari/537")
+    # 可重复运行：注册可能 409（上次已注册）。本人设备（Chrome 家族）显式登录
+    # 一次登记首见——这才是「老设备」的基线。
+    code, d = dev_raw("POST", "/api/v1/auth/login",
+                      {"phone": dv_phone, "password": "DevCool@42Qm"},
+                      ua="Mozilla/5.0 (smoke) Chrome/120.0 Safari/537")
+    check("v3.64 本人常用设备登录正常", code == 200, f"code={code}")
+    dv_uid = ((d.get("data") or {}).get("user") or {}).get("id", "")
+    # 陌生设备（攻击者家族 UA）登录成功——登录不被拦（否则本人换机也被锁在门外）。
+    code, d = dev_raw("POST", "/api/v1/auth/login",
+                      {"phone": dv_phone, "password": "DevCool@42Qm"},
+                      ua="Mozilla/5.0 (attacker) Firefox/120.0")
+    check("v3.64 陌生设备登录本身不被拦", code == 200, f"code={code}")
+    dv_uid = ((d.get("data") or {}).get("user") or {}).get("id", "")
+    # 导出被冷却闸门拒绝（device_cooldown 标记）。
+    code, d = dev_raw("POST", "/api/v1/account/export", {}, ua="Mozilla/5.0 (attacker) Firefox/120.0",
+                      uid=dv_uid)
+    check("v3.64 陌生设备导出被冷却闸门拒绝（device_cooldown）", code == 403
+          and d.get("data", {}).get("device_cooldown") is True, f"code={code}")
+    # 本人常用设备（Chrome）刚在此实例首次出现——同样处于冷却中：
+    # 冷却只看首见时间，不做家族豁免（归一化只保证不把微小 UA 差异误判为
+    # 新设备，见 Go 单测 TestDeviceCooldownForgedUAIsNewDevice 的放行路径）。
+    code, d = dev_raw("POST", "/api/v1/account/export", {}, ua="Mozilla/5.0 (smoke) Chrome/120.0 Safari/537",
+                      uid=dv_uid)
+    check("v3.64 刚首见的本人设备同样冷却（冷却只看首见时间）", code == 403
+          and d.get("data", {}).get("device_cooldown") is True, f"code={code}")
+    proc.terminate()
+    proc.wait(timeout=5)
+    shutil.rmtree(dev_dir, ignore_errors=True)
+
     # ---------------- v3.42 幂等键归档 ----------------
     print("\n  -- v3.42 幂等键归档 --")
 

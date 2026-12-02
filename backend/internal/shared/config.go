@@ -117,6 +117,11 @@ func ValidateProductionConfig() error {
 	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("HSTS_MAX_AGE"))); err != nil || n < 15552000 {
 		missing = append(missing, "HSTS_MAX_AGE（生产 HTTPS 部署必须启用，>= 15552000）")
 	}
+	// v3.64：新设备冷却窗。本地默认关闭（不打扰演示），生产必须 >= 24 小时——
+	// 盗号止损窗口短于一天就形同虚设。
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("DEVICE_TRUST_COOLDOWN_HOURS"))); err != nil || n < 24 {
+		missing = append(missing, "DEVICE_TRUST_COOLDOWN_HOURS（生产必须 >= 24）")
+	}
 	if len(TURNURLs()) == 0 {
 		missing = append(missing, "TURN_URLS/TURN_URL")
 	}
