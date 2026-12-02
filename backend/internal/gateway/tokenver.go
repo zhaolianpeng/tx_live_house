@@ -34,13 +34,15 @@ var (
 	errTokenRevoked  = errors.New("token revoked")
 	errTokenNoUser   = errors.New("user not found")
 	errTokenVerDown  = errors.New("token version lookup unavailable")
+	errTokenFrozen   = errors.New("account frozen")
 	defVerCacheTTL   = 5 * time.Second
 	maxVerCacheEntry = 20000
 )
 
 type verEntry struct {
-	ver int64
-	at  time.Time
+	ver    int64
+	status string
+	at     time.Time
 }
 
 type tokenVerCache struct {
@@ -48,8 +50,8 @@ type tokenVerCache struct {
 	entries map[string]verEntry
 	ttl     time.Duration
 	max     int
-	// lookup 回源取当前版本；exists=false 表示用户不存在（token 一律拒绝）。
-	lookup func(ctx context.Context, uid string) (ver int64, exists bool, err error)
+	// lookup 回源取当前版本与状态；exists=false 表示用户不存在（token 一律拒绝）。
+	lookup func(ctx context.Context, uid string) (ver int64, status string, exists bool, err error)
 }
 
 func newTokenVerCache() *tokenVerCache {
@@ -87,49 +89,53 @@ func tokenVerFailOpen() bool {
 	return false
 }
 
-// current 返回某用户当前的 token 版本；命中缓存直接返回，否则回源。
+// current 返回某用户当前的 token 版本与账号状态；命中缓存直接返回，否则回源。
 // 回源失败时**退回缓存里的旧值**（哪怕已过期）：认证链路不该因为一次抖动
 // 把在线用户全部踢下线，而旧值最多让吊销延迟一个 TTL。
-func (c *tokenVerCache) current(ctx context.Context, uid string) (int64, bool, error) {
+func (c *tokenVerCache) current(ctx context.Context, uid string) (int64, string, bool, error) {
 	now := time.Now()
 	c.mu.Lock()
 	e, hit := c.entries[uid]
 	c.mu.Unlock()
 	if hit && c.ttl > 0 && now.Sub(e.at) < c.ttl {
-		return e.ver, true, nil
+		return e.ver, e.status, true, nil
 	}
 
-	ver, exists, err := c.lookup(ctx, uid)
+	ver, status, exists, err := c.lookup(ctx, uid)
 	if err != nil {
 		if hit {
 			log.Printf("[gateway] token version lookup failed for %s, using stale cache: %v", uid, err)
-			return e.ver, true, nil
+			return e.ver, e.status, true, nil
 		}
-		return 0, false, err
+		return 0, "", false, err
 	}
 	if !exists {
 		c.drop(uid)
-		return 0, false, nil
+		return 0, "", false, nil
 	}
-	c.store(uid, ver, now)
-	return ver, true, nil
+	c.store(uid, ver, status, now)
+	return ver, status, true, nil
 }
 
-// push 是 user-svc 主动推来的新版本：只增不减——把一个已经吊销的 token 重新激活
-// 是比延迟吊销严重得多的错误。
-func (c *tokenVerCache) push(uid string, ver int64) {
+// push 是 user-svc 主动推来的新版本与状态：只增不减——把一个已经吊销的 token
+// 重新激活是比延迟吊销严重得多的错误。status 为空表示本次只推版本号，保留旧状态。
+func (c *tokenVerCache) push(uid string, ver int64, status string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if old, ok := c.entries[uid]; ok && old.ver > ver {
+	old, ok := c.entries[uid]
+	if ok && old.ver > ver {
 		return
+	}
+	if ok && status == "" {
+		status = old.status
 	}
 	if len(c.entries) >= c.max {
 		c.evictLocked(time.Now())
 	}
-	c.entries[uid] = verEntry{ver: ver, at: time.Now()}
+	c.entries[uid] = verEntry{ver: ver, status: status, at: time.Now()}
 }
 
-func (c *tokenVerCache) store(uid string, ver int64, at time.Time) {
+func (c *tokenVerCache) store(uid string, ver int64, status string, at time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if old, ok := c.entries[uid]; ok && old.ver > ver {
@@ -139,7 +145,7 @@ func (c *tokenVerCache) store(uid string, ver int64, at time.Time) {
 	if len(c.entries) >= c.max {
 		c.evictLocked(at)
 	}
-	c.entries[uid] = verEntry{ver: ver, at: at}
+	c.entries[uid] = verEntry{ver: ver, status: status, at: at}
 }
 
 func (c *tokenVerCache) drop(uid string) {
@@ -165,9 +171,9 @@ func (c *tokenVerCache) evictLocked(now time.Time) {
 	}
 }
 
-// check 判定一枚 token 是否仍然有效。
+// check 判定一枚 token 是否仍然有效（版本吊销 + v3.60 应急冻结状态）。
 func (c *tokenVerCache) check(ctx context.Context, uid string, tokenVer int64) error {
-	cur, exists, err := c.current(ctx, uid)
+	cur, status, exists, err := c.current(ctx, uid)
 	if err != nil {
 		if tokenVerFailOpen() {
 			log.Printf("[gateway] TOKEN_VER_FAIL_OPEN=1, accepting token for %s without version check", uid)
@@ -177,6 +183,11 @@ func (c *tokenVerCache) check(ctx context.Context, uid string, tokenVer int64) e
 	}
 	if !exists {
 		return errTokenNoUser
+	}
+	if status == "frozen" {
+		// v3.60：应急冻结优先于版本判定——即使 ver 一致（冻结期间签发的凭证
+		// 不存在，但纵深起见状态判断在前），冻结账号的一切 token 请求都拒绝。
+		return errTokenFrozen
 	}
 	if tokenVer < cur {
 		return errTokenRevoked
@@ -192,6 +203,8 @@ func (c *tokenVerCache) check(ctx context.Context, uid string, tokenVer int64) e
 // 但要让用户知道下一步该做什么。
 func failMessage(err error) (int, string) {
 	switch {
+	case errors.Is(err, errTokenFrozen):
+		return http.StatusForbidden, "账号处于应急冻结状态：全部登录已失效。确为本人操作可在登录页凭手机号、口令与短信验证码解冻"
 	case errors.Is(err, errTokenRevoked):
 		return http.StatusUnauthorized, "登录状态已失效（口令已变更或已退出登录），请重新登录"
 	case errors.Is(err, errTokenNoUser):
@@ -201,8 +214,8 @@ func failMessage(err error) (int, string) {
 	}
 }
 
-// fetchTokenVersion 回源到 user-svc 的内部端点。
-func fetchTokenVersion(ctx context.Context, uid string) (int64, bool, error) {
+// fetchTokenVersion 回源到 user-svc 的内部端点（版本号 + 账号状态）。
+func fetchTokenVersion(ctx context.Context, uid string) (int64, string, bool, error) {
 	var out struct {
 		UserID string `json:"user_id"`
 		Ver    int64  `json:"ver"`
@@ -212,11 +225,11 @@ func fetchTokenVersion(ctx context.Context, uid string) (int64, bool, error) {
 	if err != nil {
 		var se *shared.ServiceError
 		if errors.As(err, &se) && se.Status == http.StatusNotFound {
-			return 0, false, nil
+			return 0, "", false, nil
 		}
-		return 0, false, err
+		return 0, "", false, err
 	}
-	return out.Ver, true, nil
+	return out.Ver, out.Status, true, nil
 }
 
 // tokenVersionPush 接收 user-svc 推来的新版本（内部端点，外部不可达）。
@@ -228,11 +241,12 @@ func (s *Service) tokenVersionPush(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		UserID string `json:"user_id"`
 		Ver    int64  `json:"ver"`
+		Status string `json:"status"` // v3.60 可选：冻结/解冻即时生效，空则保留旧状态
 	}
 	if err := shared.Decode(r, &in); err != nil || strings.TrimSpace(in.UserID) == "" {
 		shared.Fail(w, r, http.StatusBadRequest, "缺少 user_id")
 		return
 	}
-	s.vers.push(in.UserID, in.Ver)
+	s.vers.push(in.UserID, in.Ver, in.Status)
 	shared.OK(w, r, map[string]any{"user_id": in.UserID, "ver": in.Ver})
 }

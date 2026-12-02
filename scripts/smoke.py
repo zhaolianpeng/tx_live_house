@@ -4731,6 +4731,89 @@ def main():
     check("v3.59 删除后列表清空", code == 200 and (d.get("data") or {}).get("total") == 0,
           f"total={(d.get('data') or {}).get('total')}")
 
+    # ---------------- v3.60 账号应急冻结（自我熔断）与三因子解冻 ----------------
+    print("\n  -- v3.60 应急冻结与解冻 --")
+    emg_phone = "13930000001"
+    call("POST", "/api/v1/auth/register",
+         {"phone": emg_phone, "password": "Freeze@42Qm", "nickname": "应急冻结"})
+
+    # 可重复运行：上一次冒烟结束时账号可能停在冻结态——先三因子解冻恢复基线。
+    code, d = call("POST", "/api/v1/auth/login", {"phone": emg_phone, "password": "Freeze@42Qm"})
+    if code != 200:
+        call("POST", "/api/v1/auth/emergency/unfreeze/request",
+             {"phone": emg_phone, "password": "Freeze@42Qm"})
+        emg_sms0 = last_sms_code(emg_phone, scene="emergency_unfreeze")
+        call("POST", "/api/v1/auth/emergency/unfreeze/confirm",
+             {"phone": emg_phone, "password": "Freeze@42Qm", "code": emg_sms0})
+        code, d = call("POST", "/api/v1/auth/login", {"phone": emg_phone, "password": "Freeze@42Qm"})
+
+    # 登录态在手 → 冻结 → 旧 token 立即 403（网关 status 拦截，快于任何 TTL）。
+    emg_token = d.get("data", {}).get("token", "")
+    check("v3.60 冻结前登录正常", code == 200 and bool(emg_token))
+    code, d = call("POST", "/api/v1/auth/emergency/freeze",
+                   {"phone": emg_phone, "password": "Freeze@42Qm"})
+    check("v3.60 一键冻结（手机号+口令）生效", code == 200
+          and d.get("data", {}).get("frozen") is True, f"code={code} msg={d.get('message')}")
+    code, d = call("GET", "/api/v1/users/me", token=emg_token)
+    check("v3.60 冻结后旧 token 立即被网关拦截（403）", code == 403
+          and "应急冻结" in (d.get("message") or ""), f"code={code} msg={d.get('message')}")
+
+    # 冻结后口令登录被拒且带 frozen 标记（前端据此展开解冻面板）。
+    code, d = call("POST", "/api/v1/auth/login", {"phone": emg_phone, "password": "Freeze@42Qm"})
+    check("v3.60 冻结后登录 403 且带 frozen 标记", code == 403
+          and d.get("data", {}).get("frozen") is True, f"code={code}")
+
+    # 防探测：不存在的手机号与错口令同一 401 文案。
+    code, d = call("POST", "/api/v1/auth/emergency/freeze",
+                   {"phone": "19900000009", "password": "Whatever@123"})
+    check("v3.60 冻结防探测（不存在号码同口径 401）", code == 401
+          and d.get("message") == "手机号或口令不正确", f"code={code}")
+    code, d = call("POST", "/api/v1/auth/emergency/freeze",
+                   {"phone": emg_phone, "password": "Wrong@99999"})
+    check("v3.60 冻结错口令 401 同口径", code == 401, f"code={code}")
+
+    # 解冻三因子：未冻结账号不投递 → 冻结账号申领投递 → 错码 401 → 正码解冻。
+    code, d = call("POST", "/api/v1/auth/emergency/unfreeze/request",
+                   {"phone": emg_phone, "password": "Wrong@99999"})
+    check("v3.60 解冻申领错口令 401", code == 401, f"code={code}")
+    code, d = call("POST", "/api/v1/auth/emergency/unfreeze/request",
+                   {"phone": emg_phone, "password": "Freeze@42Qm"})
+    check("v3.60 冻结账号申领解冻投递验证码", code == 200
+          and d.get("data", {}).get("sent") is True, f"code={code}")
+    emg_sms = last_sms_code(emg_phone, scene="emergency_unfreeze")
+    check("v3.60 投递 emergency_unfreeze 场景验证码", bool(emg_sms))
+    code, d = call("POST", "/api/v1/auth/emergency/unfreeze/confirm",
+                   {"phone": emg_phone, "password": "Freeze@42Qm", "code": "000000"})
+    check("v3.60 解冻错验证码 401", code == 401, f"code={code}")
+    code, d = call("POST", "/api/v1/auth/emergency/unfreeze/confirm",
+                   {"phone": emg_phone, "password": "Freeze@42Qm", "code": emg_sms})
+    check("v3.60 三因子解冻成功", code == 200
+          and d.get("data", {}).get("unfrozen") is True, f"code={code} msg={d.get('message')}")
+    code, d = call("POST", "/api/v1/auth/login", {"phone": emg_phone, "password": "Freeze@42Qm"})
+    check("v3.60 解冻后登录恢复", code == 200, f"code={code}")
+    emg_token2 = d.get("data", {}).get("token", "")
+
+    # 冻结/解冻写入本人安全时间线（在账号再次冻结前断言）。
+    code, d = call("GET", "/api/v1/risk/audit/mine?limit=50", token=emg_token2)
+    acts60 = [x.get("action") for x in (d.get("data", {}).get("items") or [])]
+    check("v3.60 冻结/解冻写入本人安全时间线",
+          "auth.emergency.freeze" in acts60 and "auth.emergency.unfreeze" in acts60,
+          f"actions={acts60[:8]}")
+
+    # 幂等与未冻结告知：未冻结账号解冻申领 sent=false（不投递可误用的短信）。
+    code, d = call("POST", "/api/v1/auth/emergency/unfreeze/request",
+                   {"phone": emg_phone, "password": "Freeze@42Qm"})
+    check("v3.60 未冻结账号解冻申领不投递（sent=false）", code == 200
+          and d.get("data", {}).get("sent") is False, f"code={code}")
+    code, d = call("POST", "/api/v1/auth/emergency/freeze",
+                   {"phone": emg_phone, "password": "Freeze@42Qm"})
+    check("v3.60 再次冻结为真实冻结（frozen=true）", code == 200
+          and d.get("data", {}).get("frozen") is True, f"code={code}")
+    code, d = call("POST", "/api/v1/auth/emergency/freeze",
+                   {"phone": emg_phone, "password": "Freeze@42Qm"})
+    check("v3.60 冻结幂等（重复冻结 already=true）", code == 200
+          and d.get("data", {}).get("already") is True, f"code={code}")
+
     # ---------------- v3.42 幂等键归档 ----------------
     print("\n  -- v3.42 幂等键归档 --")
 

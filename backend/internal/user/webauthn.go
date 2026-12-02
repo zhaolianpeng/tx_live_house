@@ -297,9 +297,17 @@ func (s *Service) webauthnLoginFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 账号状态与守卫：passkey 绕过口令爆破，但不绕过封禁与注销。
+	// 账号状态与守卫：passkey 绕过口令爆破，但不绕过封禁、应急冻结与注销。
 	if target.Status == "banned" {
 		shared.Fail(w, r, http.StatusForbidden, "账号已被封禁，如有疑问请联系客服申诉")
+		return
+	}
+	if target.Status == "frozen" {
+		shared.WriteJSON(w, http.StatusForbidden, shared.Envelope{
+			Code:    http.StatusForbidden,
+			Message: "账号处于应急冻结状态：全部登录已失效。确为本人操作可在登录页凭手机号、口令与短信验证码解冻",
+			Data:    map[string]any{"frozen": true},
+		})
 		return
 	}
 	if target.Status == "closed" {

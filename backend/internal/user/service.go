@@ -31,6 +31,9 @@ type Service struct {
 	waCreds      shared.Storer[shared.WebAuthnCred]
 	waMu         sync.Mutex
 	waChallenges map[string]waChallenge
+	// v3.60 应急冻结：24h 窗口内的冻结次数记录（防滥用，见 emergency.go）。
+	freezeMu  sync.Mutex
+	freezeLog map[string][]time.Time
 }
 
 type loginGuard struct {
@@ -48,6 +51,7 @@ func New() *Service {
 		sessions:     shared.NewTable[loginSession]("login_sessions"),
 		waCreds:      shared.NewTable[shared.WebAuthnCred]("webauthn_creds"),
 		waChallenges: make(map[string]waChallenge),
+		freezeLog:    make(map[string][]time.Time),
 	}
 	s.seed()
 	return s
@@ -154,6 +158,12 @@ func (s *Service) Register(mux *http.ServeMux) {
 	// v3.52 登录锁定的自助提前解锁：被锁用户没有登录态，两步必须匿名可达。
 	mux.HandleFunc("POST /api/v1/auth/guard/unlock/request", s.requestGuardUnlock)
 	mux.HandleFunc("POST /api/v1/auth/guard/unlock/confirm", s.confirmGuardUnlock)
+	// v3.60 应急冻结（自我熔断）：被盗时本人可能已没有登录态，冻结一步匿名可达
+	// （手机号+口令）；解冻走三因子（request/confirm 两步，同样匿名可达）。
+	mux.HandleFunc("POST /api/v1/auth/emergency/freeze", s.emergencyFreeze)
+	mux.HandleFunc("POST /api/v1/auth/emergency/unfreeze/request", s.requestEmergencyUnfreeze)
+	mux.HandleFunc("POST /api/v1/auth/emergency/unfreeze/confirm", s.confirmEmergencyUnfreeze)
+	mux.HandleFunc("GET /internal/users/{id}/status", s.userStatusInternal)
 	// v3.10 吊销：让本账号在所有设备上的旧 token 立即失效（不改口令也能自救）。
 	mux.HandleFunc("POST /api/v1/auth/logout-all", s.logoutAll)
 	// v3.12 两步验证：绑定与停用需要登录态；verify 必须匿名可达
@@ -344,6 +354,16 @@ func (s *Service) login(w http.ResponseWriter, r *http.Request) {
 	if target.Status == "banned" {
 		s.loginCleared(phone)
 		shared.Fail(w, r, http.StatusForbidden, "账号已被封禁，请联系平台申诉")
+		return
+	}
+	// v3.60 应急冻结：口令正确也拒绝登录（冻结的全部意义），带标记引导解冻面板。
+	if target.Status == "frozen" {
+		s.loginCleared(phone)
+		shared.WriteJSON(w, http.StatusForbidden, shared.Envelope{
+			Code:    http.StatusForbidden,
+			Message: "账号处于应急冻结状态：全部登录已失效。确为本人操作可在登录页凭手机号、口令与短信验证码解冻",
+			Data:    map[string]any{"frozen": true},
+		})
 		return
 	}
 	// v3.50 注销冷静期：口令正确但账号在注销流程中。冷静期未过给出可撤销的

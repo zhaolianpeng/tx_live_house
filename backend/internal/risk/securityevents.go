@@ -62,6 +62,9 @@ var securityEventActions = map[string]bool{
 	"auth.webauthn.register": true,
 	"auth.webauthn.login":    true,
 	"auth.webauthn.delete":   true,
+	// v3.60 应急冻结与解冻：都是发生在本人账号上的关键安全事件。
+	"auth.emergency.freeze":   true,
+	"auth.emergency.unfreeze": true,
 	// 会话与凭证。
 	"auth.session.revoke": true,
 	"auth.token.revoke":   true,

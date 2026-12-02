@@ -192,7 +192,11 @@ func publicPath(r *http.Request) bool {
 			"/api/v1/auth/guard/unlock/request", "/api/v1/auth/guard/unlock/confirm",
 			// v3.59 通行密钥登录的两步：用户此刻没有 token（正是要拿它换登录态），
 			// 匿名可达；finish 侧校验断言签名与质询绑定，不依赖前置登录态。
-			"/api/v1/auth/webauthn/login/begin", "/api/v1/auth/webauthn/login/finish":
+			"/api/v1/auth/webauthn/login/begin", "/api/v1/auth/webauthn/login/finish",
+			// v3.60 应急冻结/解冻：被盗用户此刻可能已没有登录态（盗号者先踢线），
+			// 三步全部匿名可达；freeze 靠手机号+口令双因子，unfreeze 三因子。
+			"/api/v1/auth/emergency/freeze",
+			"/api/v1/auth/emergency/unfreeze/request", "/api/v1/auth/emergency/unfreeze/confirm":
 			return true
 		}
 	}

@@ -34,6 +34,11 @@ export default function Login() {
   // 不强制换密）——锁定的代价止于「再验一次身份」。
   const [lockedOpen, setLockedOpen] = useState(false)
   const [unlockCode, setUnlockCode] = useState('')
+  // v3.60 应急冻结：登录 403 带 frozen 标记时展开解冻面板（三因子）；
+  // 以及「怀疑被盗」时的一键冻结入口（手机号+口令，熔断要快）。
+  const [frozenOpen, setFrozenOpen] = useState(false)
+  const [freezeOpen, setFreezeOpen] = useState(false)
+  const [unfreezeCode, setUnfreezeCode] = useState('')
 
   // 「获取验证码」按钮的倒计时（服务端另有 60s 冷却与 5 次/日限额，前端只是提示）。
   useEffect(() => {
@@ -117,6 +122,10 @@ export default function Login() {
         // v3.52：登录锁定——就地展开自助解锁通道，正常用户不必干等锁定期。
         setLockedOpen(true)
         toast('账号已临时锁定', '若这是你本人的操作失误，可凭短信验证码提前解锁；无法核实身份的尝试请等待锁定期结束', 'error')
+      } else if ((e as Error & { data?: { frozen?: boolean } }).data?.frozen) {
+        // v3.60：应急冻结——就地展开三因子解冻面板，解冻后自动重新登录。
+        setFrozenOpen(true)
+        toast('账号处于应急冻结', '全部登录已失效；确为本人操作可凭短信验证码解冻', 'error')
       } else {
         toast('操作失败', (e as Error).message, 'error')
       }
@@ -138,6 +147,62 @@ export default function Login() {
       await finish(data.token, data.user)
     } catch (e) {
       toast('通行密钥登录失败', (e as Error).message, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // v3.60 应急冻结（熔断要快）：手机号 + 口令一步完成。冻结是保护性、可逆的
+  // 操作——错冻结的代价是服务暂时中断，不冻结的代价是资金与数据损失。
+  async function doEmergencyFreeze() {
+    if (phone.length < 11 || password.length < 8) {
+      toast('请先填写手机号与口令', '应急冻结需要手机号与登录口令双因子确认', 'error')
+      return
+    }
+    if (!window.confirm('确定应急冻结该账号吗？全部登录将立即失效、消费与接单被拦截；解冻需短信验证码三因子验证。')) return
+    setBusy(true)
+    try {
+      await post('/api/v1/auth/emergency/freeze', { phone, password })
+      toast('账号已应急冻结', '全部登录态已作废；解冻请用下方解冻面板（手机号 + 口令 + 短信验证码）', 'ok')
+      setFreezeOpen(false)
+      setFrozenOpen(true)
+    } catch (e) {
+      toast('冻结失败', (e as Error).message, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // v3.60 解冻第一步：手机号 + 口令申领验证码（未冻结时服务端不投递）。
+  async function sendUnfreezeCode() {
+    try {
+      const out = await post<{ sent: boolean; frozen: boolean; retry_after?: number }>(
+        '/api/v1/auth/emergency/unfreeze/request', { phone, password })
+      if (out.retry_after) {
+        setCooldown(out.retry_after)
+        toast('稍后再试', `同一手机号 ${out.retry_after} 秒后可重新获取验证码`, 'error')
+      } else if (!out.frozen) {
+        toast('账号未冻结', '账号当前没有处于应急冻结状态，直接登录即可', 'ok')
+      } else {
+        setCooldown(60)
+        toast('验证码已发送', '5 分钟内有效；输入后即可解除冻结')
+      }
+    } catch (e) {
+      toast('发送失败', (e as Error).message, 'error')
+    }
+  }
+
+  // v3.60 解冻第二步：三因子确认后自动重新登录（解冻会吊销冻结期间的一切凭证）。
+  async function submitUnfreeze() {
+    setBusy(true)
+    try {
+      await post('/api/v1/auth/emergency/unfreeze/confirm', { phone, password, code: unfreezeCode })
+      setFrozenOpen(false)
+      setUnfreezeCode('')
+      toast('应急冻结已解除', '正在为你重新登录；若冻结不是你的操作，请立即修改密码', 'ok')
+      await submit()
+    } catch (e) {
+      toast('解冻失败', (e as Error).message, 'error')
     } finally {
       setBusy(false)
     }
@@ -424,6 +489,57 @@ export default function Login() {
                 <button className="btn btn-block mt-8" onClick={submitPasskey} disabled={busy}>
                   使用通行密钥登录
                 </button>
+              )}
+              {tab === 'login' && !frozenOpen && (
+                <button className="btn btn-block mt-8" disabled={busy}
+                  onClick={() => setFreezeOpen(!freezeOpen)}>
+                  {freezeOpen ? '收起应急冻结' : '怀疑账号被盗？一键应急冻结'}
+                </button>
+              )}
+              {freezeOpen && tab === 'login' && !frozenOpen && (
+                <div className="mt-8">
+                  <Notice>
+                    <strong>应急冻结是最后的熔断手段</strong>：冻结后全部登录立即失效、金币消费与服务接单全部拦截。
+                    这是为了在你改回控制权之前止损——解冻凭手机号、口令与短信验证码三因子，几分钟即可完成。
+                    冻结需要你在上方输入手机号与<strong>登录口令</strong>（说明：能提交正确口令的人本就已接管账号）。
+                  </Notice>
+                  <button className="btn btn-primary btn-block mt-8" disabled={busy || phone.length < 11 || password.length < 8}
+                    onClick={doEmergencyFreeze}>
+                    {busy ? '处理中…' : '确认应急冻结（立即生效）'}
+                  </button>
+                </div>
+              )}
+              {frozenOpen && tab === 'login' && (
+                <div className="mt-16">
+                  <Notice>
+                    <strong>该账号处于应急冻结状态</strong>：全部登录已失效、资金与服务操作已拦截。
+                    凭手机号、口令与短信验证码三因子解冻（口令不变、其它信息不动）。
+                    若冻结不是你的操作，说明有人掌握你的口令——解冻后请<strong>立即修改密码</strong>。
+                  </Notice>
+                  <div className="field mt-8">
+                    <label>短信验证码</label>
+                    <div className="row">
+                      <input value={unfreezeCode} onChange={(e) => setUnfreezeCode(e.target.value)}
+                        placeholder="6 位验证码" style={{ flex: 1 }} inputMode="numeric"
+                        autoComplete="one-time-code"
+                        onKeyDown={(e) => e.key === 'Enter' && submitUnfreeze()} />
+                      <button className="btn btn-sm" disabled={cooldown > 0 || phone.length < 11 || password.length < 8}
+                        onClick={sendUnfreezeCode}>
+                        {cooldown > 0 ? `${cooldown}s 后重发` : '获取验证码'}
+                      </button>
+                    </div>
+                  </div>
+                  <button className="btn btn-primary btn-block" onClick={submitUnfreeze}
+                    disabled={busy || !unfreezeCode || !password}>
+                    {busy ? '处理中…' : '验证并解除冻结'}
+                  </button>
+                  <button className="btn btn-block mt-8" disabled={busy} onClick={() => setFrozenOpen(false)}>
+                    收起解冻面板
+                  </button>
+                  <div className="tiny dim mt-8">
+                    解冻会写入审计并通知你本人；解冻时冻结期间的一切登录凭证保持作废，需重新登录。
+                  </div>
+                </div>
               )}
               {closingOpen && tab === 'login' && (
                 <div className="mt-16">

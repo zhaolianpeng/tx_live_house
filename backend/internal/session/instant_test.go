@@ -26,6 +26,8 @@ type instantEnv struct {
 	refunds  atomic.Int32
 	chargeMu sync.Mutex
 	lastRef  string
+	// v3.60：user-svc 状态桩可控值（"" = 正常），供 frozen 拦截测试切换。
+	userStatus atomic.Value // string
 }
 
 func newInstantEnv(t *testing.T) *instantEnv {
@@ -71,6 +73,9 @@ func newInstantEnv(t *testing.T) *instantEnv {
 			ok(`{"id":"ord_inst_1","state":"refunded"}`)
 		case strings.HasPrefix(r.URL.Path, "/internal/orders/") && strings.HasSuffix(r.URL.Path, "/settle"):
 			ok(`{"id":"ord_inst_1","state":"settled"}`)
+		case strings.HasPrefix(r.URL.Path, "/internal/users/") && strings.HasSuffix(r.URL.Path, "/status"):
+			st, _ := env.userStatus.Load().(string)
+			ok(`{"user_id":"usr_p","status":"` + st + `"}`)
 		default:
 			ok(`{}`)
 		}
@@ -309,5 +314,35 @@ func decodeJSON(t *testing.T, raw []byte, dst any) {
 	t.Helper()
 	if err := json.Unmarshal(raw, dst); err != nil {
 		t.Fatalf("decode %s: %v", raw, err)
+	}
+}
+
+// v3.60：主播处于应急冻结时，即时匹配的自动接麦必须被拦截且已扣费用退回。
+// 自动接麦走内部合成请求（不经网关），是冻结拦截的最后一个洞口。
+func TestInstantAutoAcceptBlockedWhenProviderFrozen(t *testing.T) {
+	env := newInstantEnv(t)
+	s := New()
+	instantBroadcast(s, true)
+	env.userStatus.Store("frozen")
+
+	rec := instantRequest(s)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create request = %d %s", rec.Code, rec.Body.String())
+	}
+	reqs := s.instantRequests.List()
+	if len(reqs) != 1 {
+		t.Fatalf("instant requests = %+v", reqs)
+	}
+	if reqs[0].State == instantStateAccepted {
+		t.Fatal("冻结主播的 auto_accept 场次不应被自动接麦")
+	}
+	if reqs[0].SessionID != "" {
+		t.Fatal("冻结拦截后不应建立会话")
+	}
+	if env.charges.Load() != 1 {
+		t.Fatalf("建单扣费应已发生（随后退回），实际 %d 次", env.charges.Load())
+	}
+	if env.refunds.Load() < 1 {
+		t.Fatal("接麦被拦后已扣费用应原路退回")
 	}
 }

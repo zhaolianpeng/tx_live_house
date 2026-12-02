@@ -319,6 +319,28 @@ export default function Account() {
     finally { setBusy('') }
   }
 
+  // ---------------- v3.60 应急冻结（自我熔断） ----------------
+  // 收到「非本人登录」类通知、判断账号可能被盗时的一键止血：全部登录立即失效、
+  // 消费与接单被拦截。解冻在登录页走三因子（手机号+口令+短信验证码）。
+  // 高危操作，要求重新输入手机号与口令确认（不接受当前登录态代替口令——
+  // 冻结能力本身若被浏览器劫持的会话触发，等于给攻击者一个 DoS 开关）。
+  const [emgOpen, setEmgOpen] = useState(false)
+  const [emgPhone, setEmgPhone] = useState('')
+  const [emgPass, setEmgPass] = useState('')
+
+  async function doEmergencyFreeze() {
+    if (!window.confirm('确定应急冻结该账号吗？全部登录将立即失效、消费与接单被拦截；解冻需短信验证码三因子验证。')) return
+    setBusy('emg-freeze')
+    try {
+      await post('/api/v1/auth/emergency/freeze', { phone: emgPhone, password: emgPass })
+      setEmgOpen(false)
+      setEmgPhone('')
+      setEmgPass('')
+      toast('账号已应急冻结', '全部登录态已作废；解冻请前往登录页，凭手机号、口令与短信验证码完成三因子验证', 'ok')
+    } catch (e) { toast('冻结失败', (e as Error).message, 'error') }
+    finally { setBusy('') }
+  }
+
   // ---------------- v3.51 账号安全活动时间线（数据主体透明权） ----------------
   // 审计链的本人视图：改密、MFA 启停、设备吊销、注销申请这些「发生在
   // 我的账号上的事」不再散落在站内信里。服务端按主体过滤 + 白名单动作，
@@ -897,6 +919,46 @@ export default function Account() {
               通行密钥替代口令，但<strong>不豁免</strong>敏感操作的二次验证（导出数据等仍要求新鲜度）；
               启用两步验证的账号，口令登录路径仍按既有规则走。移除会立即生效并通知你本人。
             </div>
+          </>
+        )}
+      </Card>
+
+      <Card title="应急冻结（被盗止损）" className="mt-16"
+        note="v3.60：收到「非本人登录」通知、判断账号可能被盗时的一键熔断——冻结后全部登录立即失效、金币消费与服务接单全部拦截">
+        {emgOpen ? (
+          <>
+            <Notice>
+              冻结是<strong>保护性、可逆</strong>的操作：错冻结的代价是几分钟的服务中断（三因子解冻），
+              不冻结的代价可能是资金与数据损失。为防止浏览器中被劫持的会话触发冻结骚扰，
+              请重新输入<strong>注册手机号与登录口令</strong>确认。
+            </Notice>
+            <div className="field mt-8">
+              <label>注册手机号</label>
+              <input value={emgPhone} onChange={(e) => setEmgPhone(e.target.value)} placeholder="11 位手机号" />
+            </div>
+            <div className="field">
+              <label>登录口令</label>
+              <input type="password" value={emgPass} onChange={(e) => setEmgPass(e.target.value)}
+                placeholder="当前登录口令" />
+            </div>
+            <div className="row">
+              <button className="btn btn-primary" style={{ flex: 1 }} disabled={busy === 'emg-freeze' || emgPhone.length < 11 || emgPass.length < 8}
+                onClick={doEmergencyFreeze}>
+                {busy === 'emg-freeze' ? '处理中…' : '确认应急冻结（立即生效）'}
+              </button>
+              <button className="btn" disabled={busy === 'emg-freeze'} onClick={() => setEmgOpen(false)}>取消</button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="small muted" style={{ lineHeight: 1.9 }}>
+              冻结后：全部设备登录态立即作废（含通行密钥与两步验证会话）、网关拦截一切带身份的请求、
+              即时匹配与接单被服务端拒绝。解冻凭手机号、口令与短信验证码三因子，在登录页完成，
+              解冻后重新登录即可。冻结与解冻都会写入审计链并通知你本人。
+            </div>
+            <button className="btn mt-12" disabled={busy === 'emg-freeze'} onClick={() => setEmgOpen(true)}>
+              一键应急冻结账号
+            </button>
           </>
         )}
       </Card>

@@ -136,7 +136,7 @@ func TestRevokedSessionRejectedAtGateway(t *testing.T) {
 	revoked := map[string]bool{}
 	s, mu := newGatewayWithUserStub(t, revoked)
 	// 预置版本缓存：版本校验必须命中，否则 503 会盖过本版要验证的 401。
-	s.vers.push("usr_x", 0)
+	s.vers.push("usr_x", 0, "")
 
 	tok := shared.Sign(shared.Claims{Sub: "usr_x", Role: "user", SID: "dev_1"}, time.Hour)
 	if code, body := callGateway(t, s, http.MethodGet, "/api/v1/users/me", tok); code == http.StatusUnauthorized {
@@ -172,7 +172,7 @@ func TestRevokedSessionRejectedAtGateway(t *testing.T) {
 
 func TestOldTokenWithoutSidStillAccepted(t *testing.T) {
 	s, _ := newGatewayWithUserStub(t, map[string]bool{})
-	s.vers.push("usr_x", 0)
+	s.vers.push("usr_x", 0, "")
 	// v3.13 及之前签发的 token 没有 sid：只受版本号控制，升级不踢人。
 	tok := shared.Sign(shared.Claims{Sub: "usr_x", Role: "user"}, time.Hour)
 	if code, _ := callGateway(t, s, http.MethodGet, "/api/v1/users/me", tok); code == http.StatusUnauthorized {

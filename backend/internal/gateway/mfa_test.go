@@ -45,7 +45,7 @@ func TestMFARequiredRoleBlockedWithoutSecondFactor(t *testing.T) {
 	t.Setenv("MFA_REQUIRED_ROLES", "admin")
 	s := gatewayForMFA(t)
 	// 版本校验必须命中缓存，否则回源失败会先回 503（那是 v3.10 的语义，不是本版）。
-	s.vers.push("usr_admin", 0)
+	s.vers.push("usr_admin", 0, "")
 
 	plain := shared.Sign(shared.Claims{Sub: "usr_admin", Role: "admin"}, time.Hour)
 	code, body := callGateway(t, s, http.MethodGet, "/api/v1/admin/dashboard", plain)
@@ -67,7 +67,7 @@ func TestMFARequiredRoleBlockedWithoutSecondFactor(t *testing.T) {
 func TestMFAEnrollPathsStayReachable(t *testing.T) {
 	t.Setenv("MFA_REQUIRED_ROLES", "admin")
 	s := gatewayForMFA(t)
-	s.vers.push("usr_admin", 0)
+	s.vers.push("usr_admin", 0, "")
 	plain := shared.Sign(shared.Claims{Sub: "usr_admin", Role: "admin"}, time.Hour)
 
 	// 这份白名单必须刚好够完成绑定，否则「要求绑定」与「允许绑定」互相死锁。
@@ -94,7 +94,7 @@ func TestMFAEnrollPathsStayReachable(t *testing.T) {
 func TestMFANotRequiredByDefault(t *testing.T) {
 	t.Setenv("MFA_REQUIRED_ROLES", "")
 	s := gatewayForMFA(t)
-	s.vers.push("usr_admin", 0)
+	s.vers.push("usr_admin", 0, "")
 	plain := shared.Sign(shared.Claims{Sub: "usr_admin", Role: "admin"}, time.Hour)
 
 	// 默认不强制：本地演示与冒烟需要能直接用口令登录，否则整套链路无法自举。
@@ -131,7 +131,7 @@ func TestMFAGateOrderingAfterRevocation(t *testing.T) {
 	// 顺序反了会让「已吊销 + 缺 MFA」的请求拿到 403，客户端会误以为「补个码就行」。
 	t.Setenv("MFA_REQUIRED_ROLES", "admin")
 	s := gatewayForMFA(t)
-	s.vers.push("usr_admin", 3)
+	s.vers.push("usr_admin", 3, "")
 
 	stale := shared.Sign(shared.Claims{Sub: "usr_admin", Role: "admin", Ver: 1}, time.Hour)
 	code, body := callGateway(t, s, http.MethodGet, "/api/v1/admin/dashboard", stale)

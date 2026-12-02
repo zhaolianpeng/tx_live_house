@@ -3,6 +3,7 @@ package session
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -74,6 +75,18 @@ func (s *Service) riskGate(r *http.Request, uid, scene string, amountFen int) er
 	return shared.Post(r.Context(), "risk", "/api/v1/risk/evaluate", map[string]any{
 		"user_id": uid, "scene": scene, "amount_fen": amountFen,
 	}, nil)
+}
+
+// userFrozen 查询用户是否处于 v3.60 应急冻结状态（回源 user-svc 的最小读口，
+// 只暴露 status）。错误原样返回，由调用方决定 fail 方向。
+func (s *Service) userFrozen(r *http.Request, uid string) (bool, error) {
+	var out struct {
+		Status string `json:"status"`
+	}
+	if err := shared.Get(r.Context(), "user", "/internal/users/"+url.PathEscape(uid)+"/status", &out); err != nil {
+		return false, err
+	}
+	return out.Status == "frozen", nil
 }
 
 // refund 已由 v2.9 的 refundOrder 取代：直接 fire-and-forget 调 billing 会在
@@ -563,6 +576,17 @@ func (s *Service) acceptInvitation(w http.ResponseWriter, r *http.Request) {
 	}
 	if b.UserID != uid {
 		shared.Fail(w, r, http.StatusForbidden, "只允许本人开播场次接麦")
+		return
+	}
+	// v3.60：应急冻结兜底。手动接麦需要主播 token（网关按 frozen 拦截），但
+	// 即时匹配的自动接麦走内部合成请求（synthRequest），不经网关——不查这一步，
+	// 冻结主播的 auto_accept 场次会在冻结期间被自动接单扣款。fail-closed：
+	// 回源失败按拒绝处理（用户侧可重试，资金误扣不可逆）。
+	if frozen, err := s.userFrozen(r, uid); err == nil && frozen {
+		shared.Fail(w, r, http.StatusForbidden, "账号处于应急冻结状态，暂不能接麦；解冻后邀请费用将原路退回")
+		return
+	} else if err != nil {
+		shared.Fail(w, r, http.StatusForbidden, "接麦资格校验暂不可用，请稍后重试")
 		return
 	}
 
