@@ -25,6 +25,10 @@ export default function Login() {
   const [mfaRecOpen, setMfaRecOpen] = useState(false)
   const [mfaRecCode, setMfaRecCode] = useState('')
   const [mfaRecCodes, setMfaRecCodes] = useState<string[]>([])
+  // v3.50 注销冷静期：登录 403 带出 account_closing 标记时，就地展开撤销通道
+  // （手机号 + 口令 + 短信验证码三因子）——冷静期是给反悔用的，不是给断联用的。
+  const [closingOpen, setClosingOpen] = useState(false)
+  const [closeCode, setCloseCode] = useState('')
 
   // 「获取验证码」按钮的倒计时（服务端另有 60s 冷却与 5 次/日限额，前端只是提示）。
   useEffect(() => {
@@ -99,7 +103,41 @@ export default function Login() {
       }
       await finish(data.token as string, data.user as User)
     } catch (e) {
-      toast('操作失败', (e as Error).message, 'error')
+      const d = (e as Error & { data?: { account_closing?: boolean } }).data || {}
+      if (d.account_closing) {
+        // v3.50：账号在注销冷静期——给出撤销通道而不是一句冷冰冰的拒绝。
+        setClosingOpen(true)
+        toast('账号处于注销冷静期', '可凭短信验证码撤销注销并恢复账号；冷静期结束后将匿名化且无法恢复', 'error')
+      } else {
+        toast('操作失败', (e as Error).message, 'error')
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // v3.50 注销撤销第一步：手机号 + 口令申领短信验证码（与忘记密码同构的防探测口径）。
+  async function sendCloseCancelCode() {
+    try {
+      await post('/api/v1/auth/account-close/code', { phone, password })
+      setCooldown(60)
+      toast('验证码已发送', '若账号确实处于注销冷静期，验证码已发送；5 分钟内有效')
+    } catch (e) {
+      toast('发送失败', (e as Error).message, 'error')
+    }
+  }
+
+  // v3.50 注销撤销第二步：三因子校验通过后账号恢复 active，直接用当前口令重新登录。
+  async function submitCloseCancel() {
+    setBusy(true)
+    try {
+      await post('/api/v1/auth/account-close/cancel', { phone, password, code: closeCode })
+      setClosingOpen(false)
+      setCloseCode('')
+      toast('注销已撤销', '账号已恢复正常，正在为你重新登录', 'ok')
+      await submit()
+    } catch (e) {
+      toast('撤销失败', (e as Error).message, 'error')
     } finally {
       setBusy(false)
     }
@@ -320,6 +358,37 @@ export default function Login() {
               <button className="btn btn-primary btn-block" onClick={submit} disabled={busy}>
                 {busy ? '处理中…' : tab === 'login' ? '登录' : '注册并完成实名'}
               </button>
+              {closingOpen && tab === 'login' && (
+                <div className="mt-16">
+                  <Notice>
+                    <strong>该账号处于注销冷静期</strong>：凭手机号、登录口令与短信验证码即可撤销注销，
+                    账号与数据恢复原状。<strong>冷静期结束后账号将被匿名化，届时无法再撤销。</strong>
+                  </Notice>
+                  <div className="field mt-8">
+                    <label>短信验证码</label>
+                    <div className="row">
+                      <input value={closeCode} onChange={(e) => setCloseCode(e.target.value)}
+                        placeholder="6 位验证码" style={{ flex: 1 }} inputMode="numeric"
+                        autoComplete="one-time-code"
+                        onKeyDown={(e) => e.key === 'Enter' && submitCloseCancel()} />
+                      <button className="btn btn-sm" disabled={cooldown > 0 || phone.length < 11 || password.length < 8}
+                        onClick={sendCloseCancelCode}>
+                        {cooldown > 0 ? `${cooldown}s 后重发` : '获取验证码'}
+                      </button>
+                    </div>
+                  </div>
+                  <button className="btn btn-primary btn-block" onClick={submitCloseCancel}
+                    disabled={busy || !closeCode || !password}>
+                    {busy ? '处理中…' : '撤销注销并恢复账号'}
+                  </button>
+                  <button className="btn btn-block mt-8" disabled={busy} onClick={() => setClosingOpen(false)}>
+                    收起撤销面板
+                  </button>
+                  <div className="tiny dim mt-8">
+                    申领与撤销都会写入审计；错口令、错验证码与登录失败共用同一份计数与锁定策略。
+                  </div>
+                </div>
+              )}
             </>
           )}
             </>

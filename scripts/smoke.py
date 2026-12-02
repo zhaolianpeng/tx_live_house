@@ -1178,6 +1178,60 @@ def main():
     code, _ = call("GET", "/api/v1/risk/insider", token=host_token)
     check("v3.49 普通用户不可见聚合视图", code == 403, f"code={code}")
 
+    # ---------------- v3.50 账号注销与数据删除权 ----------------
+    print("\n  -- v3.50 账号注销与数据删除权 --")
+    cl_phone = "13920000001"
+    call("POST", "/api/v1/auth/register",
+         {"phone": cl_phone, "password": "Close@42Qm", "nickname": "注销测试"})
+    code, d = call("POST", "/api/v1/auth/login", {"phone": cl_phone, "password": "Close@42Qm"})
+    cl_tok = d.get("data", {}).get("token", "")
+    check("v3.50 注销测试账号注册并登录", code == 200 and bool(cl_tok))
+
+    # 手滑保护：确认手机号必须与账号一致。
+    code, d = call("POST", "/api/v1/account/close", {"confirm_phone": "13900000000"}, cl_tok)
+    check("v3.50 确认手机号不一致被拒", code == 400, f"code={code}")
+
+    # 正确申请：进入冷静期；受理即全部登录态吊销（TokenVer++）。
+    code, d = call("POST", "/api/v1/account/close", {"confirm_phone": cl_phone}, cl_tok)
+    check("v3.50 注销申请受理（closing + 冷静期时限）", code == 200
+          and d.get("data", {}).get("status") == "closing"
+          and bool(d.get("data", {}).get("cooldown_ends_at")), f"code={code}")
+    code, d = call("GET", "/api/v1/users/me", token=cl_tok)
+    check("v3.50 注销受理后登录态立即失效", code == 401, f"code={code}")
+
+    # 冷静期内登录：403 + account_closing——撤销入口的告知渠道。
+    code, d = call("POST", "/api/v1/auth/login", {"phone": cl_phone, "password": "Close@42Qm"})
+    check("v3.50 冷静期内登录被拒并带撤销引导", code == 403
+          and d.get("data", {}).get("account_closing") is True, f"code={code}")
+
+    # 撤销通道防探测：错口令 401（与登录守卫共享计数）。
+    code, d = call("POST", "/api/v1/auth/account-close/code",
+                   {"phone": cl_phone, "password": "Wrong@42Qm"})
+    check("v3.50 撤销申领错口令 401", code == 401, f"code={code}")
+
+    # 正确申领（匿名接口）→ 取码 → 错码 401 → 正码三因子撤销。
+    code, d = call("POST", "/api/v1/auth/account-close/code",
+                   {"phone": cl_phone, "password": "Close@42Qm"})
+    check("v3.50 撤销申领正确口令放行", code == 200, f"code={code}")
+    cl_sms = last_sms_code(cl_phone, scene="account_close")
+    check("v3.50 投递 account_close 场景验证码", bool(cl_sms))
+    code, d = call("POST", "/api/v1/auth/account-close/cancel",
+                   {"phone": cl_phone, "password": "Close@42Qm", "code": "000000"})
+    check("v3.50 错验证码撤销被拒", code == 401, f"code={code}")
+    code, d = call("POST", "/api/v1/auth/account-close/cancel",
+                   {"phone": cl_phone, "password": "Close@42Qm", "code": cl_sms})
+    check("v3.50 三因子撤销恢复 active", code == 200
+          and d.get("data", {}).get("status") == "active", f"code={code}")
+
+    # 撤销后重新登录成功（旧 token 已随版本轮换失效，必须重新登录）。
+    code, d = call("POST", "/api/v1/auth/login", {"phone": cl_phone, "password": "Close@42Qm"})
+    cl_tok2 = d.get("data", {}).get("token", "")
+    check("v3.50 撤销后重新登录成功", code == 200 and bool(cl_tok2))
+
+    # 管理员账号不提供自助注销（平台治理密钥不归个人处置）。
+    code, d = call("POST", "/api/v1/account/close", {"confirm_phone": "13800000000"}, admin_token)
+    check("v3.50 管理员账号不可自助注销", code == 403, f"code={code}")
+
     code, chain3 = call("GET", "/api/v1/risk/audit-verify", token=admin_token)
     check("v1.3 全链路后审计哈希链仍完整", code == 200
           and chain3.get("data", {}).get("valid") is True,

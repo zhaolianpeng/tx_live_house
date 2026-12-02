@@ -17,6 +17,9 @@ type User struct {
 	BirthDate    string `json:"birth_date"`
 	Adult        bool   `json:"adult"`
 	Status       string `json:"status"`
+	// ClosingAt 是 v3.50 注销冷静期的开始时间（RFC3339）：status=closing 时有效，
+	// 冷静期过期后该账号的下次登录尝试触发匿名化清理（惰性 purge）。
+	ClosingAt string `json:"closing_at,omitempty"`
 	// TokenVer 是 v3.10 的 token 版本号（默认 0）：改密 / 重置 / 退出所有设备 /
 	// 封禁时 +1，网关据此判定「这枚 token 是否已落后于当前版本」。
 	// 只增不减——把版本回退等于把已吊销的 token 重新激活。

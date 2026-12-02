@@ -130,7 +130,7 @@ function NotificationPreferences() {
 }
 
 export default function Account() {
-  const { user, toast, navigate, tick } = useApp()
+  const { user, setUser, toast, navigate, tick } = useApp()
   const [me, setMe] = useState<User | null>(null)
   const [orders, setOrders] = useState<Order[]>([])
   const [sessions, setSessions] = useState<Session[]>([])
@@ -415,6 +415,53 @@ export default function Account() {
   const refunded = orders.filter((o) => o.state === 'refunded').length
   const roleLabel = user?.role === 'admin' ? '平台管理员' : user?.role === 'provider' ? '主播端' : '用户端'
   const providerName = (id: string) => providers.find((p) => p.id === id)?.display_name || id.slice(0, 16)
+
+  // ---------------- v3.50 账号注销（危险区） ----------------
+  // 个保法的注销权 / 删除权：注册进来的路有多宽，离开的路就该有多宽。
+  // 申请后进入冷静期（默认 72 小时），期间可凭三因子撤销；逾期匿名化。
+  const [closeConfirm, setCloseConfirm] = useState('')
+  const [closeAgree, setCloseAgree] = useState(false)
+  const [closeStepUp, setCloseStepUp] = useState('')
+  const [closeStepUpCode, setCloseStepUpCode] = useState('')
+
+  async function doCloseAccount() {
+    if (!closeAgree) {
+      toast('请先勾选确认', '注销不可轻率：请阅读后果说明并勾选确认', 'error')
+      return
+    }
+    setBusy('close')
+    try {
+      let stepTicket = closeStepUp
+      if (mfa?.enabled && !stepTicket) {
+        if (!closeStepUpCode.trim()) {
+          toast('需要动态码', '该账号已启用两步验证：注销前请在下方输入验证器动态码，再点击申请注销', 'error')
+          return
+        }
+        const su = await post<{ ticket: string }>('/api/v1/auth/mfa/step-up', { code: closeStepUpCode.trim() })
+        stepTicket = su.ticket
+        setCloseStepUp(su.ticket)
+        setCloseStepUpCode('')
+      }
+      const headers: Record<string, string> = {}
+      if (stepTicket) headers['X-MFA-StepUp'] = stepTicket
+      await post('/api/v1/account/close', { confirm_phone: closeConfirm },
+        Object.keys(headers).length ? headers : undefined)
+      // 注销受理即全部 token 吊销：本机也失去登录态，回登录页。
+      // 冷静期内反悔 → 登录页会就地带出撤销面板。
+      auth.clear()
+      setUser(null)
+      navigate('/login')
+      toast('注销已受理', '已进入冷静期：期间可重新登录并凭短信验证码撤销；逾期账号将匿名化', 'ok')
+    } catch (e) {
+      const msg = (e as Error).message || ''
+      if (msg.includes('step-up') || msg.includes('两步验证')) {
+        setCloseStepUp('')
+        toast('需要重新验证动态码', msg, 'error')
+      } else {
+        toast('注销失败', msg, 'error')
+      }
+    } finally { setBusy('') }
+  }
 
   return (
     <>
@@ -784,6 +831,55 @@ export default function Account() {
           最近预约状态：{bookings.slice(0, 3).map((b) => bookingStateName[b.status] || b.status).join(' · ') || '暂无预约'}
         </div>
       </Card>
+
+      {me && me.role !== 'admin' && (
+        <Card title="注销账号（危险区）" className="mt-16"
+          note="v3.50：个人信息保护法的删除权 / 注销权——注册进来的路有多宽，离开的路就该有多宽">
+          <Notice tone="warn">
+            注销后果：<strong>进入冷静期（默认 72 小时）后，账号将被匿名化且不可恢复</strong>。
+            昵称与手机号将被清除、两步验证配置作废、全部登录态立即失效；因法律法规要求而保留的交易与审计记录
+            将按既定保存期继续留存（记录会被去标识化，不再关联到可识别的身份）。
+            冷静期内可重新登录并凭短信验证码<strong>撤销注销</strong>。
+          </Notice>
+          <div className="row mt-16">
+            <div style={{ flex: 1 }}>
+              <div className="field">
+                <label>输入完整手机号以确认注销</label>
+                <input value={closeConfirm} onChange={(e) => setCloseConfirm(e.target.value)}
+                  placeholder={me.phone} autoComplete="off" />
+              </div>
+              {mfa?.enabled && (
+                <div className="field mt-8">
+                  {closeStepUp ? (
+                    <div className="small">
+                      <span className="muted">已通过两步验证（票据 10 分钟内有效）</span>{' '}
+                      <button className="btn btn-sm" onClick={() => { setCloseStepUp(''); setCloseStepUpCode('') }}>重新验证</button>
+                    </div>
+                  ) : (
+                    <>
+                      <label>验证器动态码（注销前需二次验证）</label>
+                      <input value={closeStepUpCode} onChange={(e) => setCloseStepUpCode(e.target.value)}
+                        placeholder="6 位动态码" inputMode="numeric" autoComplete="one-time-code" />
+                    </>
+                  )}
+                </div>
+              )}
+              <label className="tiny dim mt-8" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <input type="checkbox" checked={closeAgree} onChange={(e) => setCloseAgree(e.target.checked)} />
+                我已了解注销后果：冷静期结束将匿名化且不可恢复
+              </label>
+              <div className="tiny dim mt-8">
+                申请受理后本设备立即退出登录；管理员账号不提供自助注销（平台治理密钥不归个人处置）。
+                交易账单、会话审计等依法保留的记录由平台按保存期继续管理，不再对外展示。
+              </div>
+            </div>
+            <button className="btn" disabled={busy === 'close' || closeConfirm !== me.phone || !closeAgree}
+              onClick={doCloseAccount}>
+              {busy === 'close' ? '提交中…' : '申请注销账号'}
+            </button>
+          </div>
+        </Card>
+      )}
     </>
   )
 }

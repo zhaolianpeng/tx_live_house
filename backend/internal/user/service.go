@@ -185,6 +185,10 @@ func (s *Service) Register(mux *http.ServeMux) {
 	// v2.7 个人数据导出：先申领短期一次性凭据，再用凭据换取服务端聚合的副本。
 	mux.HandleFunc("POST /api/v1/account/export", s.requestExport)
 	mux.HandleFunc("GET /api/v1/account/export/{token}", s.downloadExport)
+	// v3.50 注销：申请需登录态；撤销走匿名三因子通道（网关白名单放行）。
+	mux.HandleFunc("POST /api/v1/account/close", s.closeAccount)
+	mux.HandleFunc("POST /api/v1/auth/account-close/code", s.requestCloseCancelCode)
+	mux.HandleFunc("POST /api/v1/auth/account-close/cancel", s.cancelClose)
 
 	// v3.4 登录防护：内部端点由 admin-svc 转发，外部不能直达（/internal/* 不经网关）。
 	mux.HandleFunc("GET /internal/login-guard", s.loginGuardStatus)
@@ -323,6 +327,31 @@ func (s *Service) login(w http.ResponseWriter, r *http.Request) {
 	if target.Status == "banned" {
 		s.loginCleared(phone)
 		shared.Fail(w, r, http.StatusForbidden, "账号已被封禁，请联系平台申诉")
+		return
+	}
+	// v3.50 注销冷静期：口令正确但账号在注销流程中。冷静期未过给出可撤销的
+	// 标记（不透露更多状态）；冷静期已过则当场执行匿名化清理，并如实告知。
+	if target.Status == "closing" {
+		s.loginCleared(phone)
+		if s.purgeIfExpired(r.Context(), target) {
+			shared.Fail(w, r, http.StatusUnauthorized, "该账号已完成注销并匿名化处理")
+			return
+		}
+		ends := ""
+		if at, err := time.Parse(time.RFC3339, target.ClosingAt); err == nil {
+			ends = at.Add(time.Duration(CloseCooldownHours()) * time.Hour).Format(time.RFC3339)
+		}
+		shared.WriteJSON(w, http.StatusForbidden, shared.Envelope{
+			Code:      http.StatusForbidden,
+			Message:   "该账号处于注销冷静期，可凭手机号、口令与短信验证码撤销注销（POST /api/v1/auth/account-close/cancel）",
+			Data:      map[string]any{"account_closing": true, "cooldown_ends_at": ends},
+			RequestID: shared.RequestID(r),
+		})
+		return
+	}
+	if target.Status == "closed" {
+		s.loginCleared(phone)
+		shared.Fail(w, r, http.StatusUnauthorized, "该账号已完成注销并匿名化处理")
 		return
 	}
 	s.loginCleared(phone)

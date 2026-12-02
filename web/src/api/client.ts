@@ -381,7 +381,11 @@ export async function api<T = any>(path: string, init?: {
     throw new Error('服务响应异常 (HTTP ' + res.status + ')')
   }
   if (!res.ok || (json.code !== undefined && json.code !== 0)) {
-    throw new Error(json.message || '请求失败 (HTTP ' + res.status + ')')
+    // v3.50：错误也把 data 带出去——登录 403 的 account_closing 标记、
+    // mfa_stepup_required 等引导信息都在 data 里，调用方据此切换界面分支。
+    const err = new Error(json.message || '请求失败 (HTTP ' + res.status + ')') as Error & { data?: any }
+    err.data = json.data
+    throw err
   }
   return json.data as T
 }
