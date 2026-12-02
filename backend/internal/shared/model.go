@@ -70,22 +70,22 @@ func maskPhone(p string) string {
 // ---------------- 供给域 ----------------
 
 type Provider struct {
-	ID            string  `json:"id"`
-	UserID        string  `json:"user_id"`
-	DisplayName   string  `json:"display_name"`
-	Category      string  `json:"category"`
-	Bio           string  `json:"bio"`
-	Credential    string  `json:"credential"`
-	ReviewStatus  string  `json:"review_status"`
-	Online        bool    `json:"online"`
-	Rating        float64 `json:"rating"`
+	ID           string  `json:"id"`
+	UserID       string  `json:"user_id"`
+	DisplayName  string  `json:"display_name"`
+	Category     string  `json:"category"`
+	Bio          string  `json:"bio"`
+	Credential   string  `json:"credential"`
+	ReviewStatus string  `json:"review_status"`
+	Online       bool    `json:"online"`
+	Rating       float64 `json:"rating"`
 	// v3.46 评分可信度：Rating 是贝叶斯平滑后的展示值（抗少量刷分虚高），
 	// RatingCount 是计入评分的已审核评价条数——前端必须一起展示，
 	// 「4.9 分」和「4.9 分 · 32 条评价」的可信度完全不同。
-	RatingCount   int     `json:"rating_count"`
-	RatePerMinFen int     `json:"rate_per_min_fen"`
-	TotalSessions int     `json:"total_sessions"`
-	CreatedAt     string  `json:"created_at"`
+	RatingCount   int    `json:"rating_count"`
+	RatePerMinFen int    `json:"rate_per_min_fen"`
+	TotalSessions int    `json:"total_sessions"`
+	CreatedAt     string `json:"created_at"`
 }
 
 func (p Provider) GetID() string { return p.ID }
