@@ -167,10 +167,10 @@ func (s *Service) listInsider(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	type view struct {
-		Actor string `json:"actor"`
+		Actor  string `json:"actor"`
 		Action string `json:"action"`
-		Count int    `json:"count"`
-		Limit int    `json:"limit"`
+		Count  int    `json:"count"`
+		Limit  int    `json:"limit"`
 		Window string `json:"window"`
 	}
 	items := []view{}
