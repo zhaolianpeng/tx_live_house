@@ -3,6 +3,8 @@ package safety
 import (
 	"log"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"liveplatform/internal/shared"
@@ -200,7 +202,9 @@ func (s *Service) report(w http.ResponseWriter, r *http.Request) {
 func (s *Service) listCases(w http.ResponseWriter, r *http.Request) {
 	uid, role, _ := shared.Identity(r)
 	items := s.cases.List()
-	if r.URL.Query().Get("scope") == "mine" && role != "admin" {
+	// v3.48：工单默认按本人视角收口——非管理员只能看自己发起的举报，
+	// 「默认全量、scope=mine 才收窄」的旧写法在管理端鉴权疏漏时等于全量泄露。
+	if role != "admin" && !shared.IsInternal(r) {
 		mine := make([]shared.SafetyCase, 0)
 		for _, c := range items {
 			if c.ReporterID == uid {
@@ -252,9 +256,50 @@ func (s *Service) decide(w http.ResponseWriter, r *http.Request) {
 	shared.OK(w, r, c)
 }
 
+// ---------------------------------------------------------------------------
+// v3.48 证据调阅的权限隔离与调阅审计。
+//
+// 证据是举报与机审留存的凭据（哈希链、WORM 对象键、保留期），是工单里
+// 最敏感的内容——v1.4 建链时防的是「证据被改」（哈希链 + 不可变存储），
+// 却把「证据被看」留成了敞口：listEvidence 不验身份、不留痕、一次倒出
+// 全量。三道闸门（缺一不可，按最小化原则设计）：
+//   1. **身份**：只有管理员与内网服务可调阅，匿名 / 普通用户一律 403；
+//   2. **范围**：必须指定 case_id——禁止全量倒出，一次调阅只看一案；
+//   3. **理由**：必须带调阅理由（≥8 字符）——「谁都可以看」与「看得有据」
+//      的区别就在这一条，理由随审计入链，事后可追责。
+// 每次成功调阅写审计 evidence.access（谁、哪案、几条、为何、request_id）：
+// 证据防篡改只保了证据本身，调阅行为本身也是需要防抵赖的记录。
+// ---------------------------------------------------------------------------
+
 func (s *Service) listEvidence(w http.ResponseWriter, r *http.Request) {
-	items := s.evidence.List()
-	shared.OK(w, r, map[string]any{"items": items, "total": len(items)})
+	uid, role, _ := shared.Identity(r)
+	if role != "admin" && !shared.IsInternal(r) {
+		shared.Fail(w, r, http.StatusForbidden, "证据调阅需要管理员权限")
+		return
+	}
+	caseID := strings.TrimSpace(r.URL.Query().Get("case_id"))
+	if caseID == "" {
+		shared.Fail(w, r, http.StatusBadRequest, "证据调阅必须指定工单（case_id）——不支持全量倒出")
+		return
+	}
+	reason := strings.TrimSpace(r.URL.Query().Get("reason"))
+	if len(reason) < 8 {
+		shared.Fail(w, r, http.StatusBadRequest, "调阅必须说明理由（≥8 字符），理由将随审计入链")
+		return
+	}
+	if _, ok := s.cases.Get(caseID); !ok {
+		shared.Fail(w, r, http.StatusNotFound, "工单不存在")
+		return
+	}
+	items := s.evidence.Find(func(e shared.Evidence) bool { return e.CaseID == caseID })
+	if uid == "" {
+		uid = "internal"
+	}
+	_ = shared.Post(r.Context(), "risk", "/internal/audit", map[string]any{
+		"actor": uid, "action": "evidence.access", "target": caseID,
+		"payload": "count=" + strconv.Itoa(len(items)) + " reason=" + reason,
+	}, nil)
+	shared.OK(w, r, map[string]any{"items": items, "total": len(items), "reason": reason})
 }
 
 func (s *Service) listTasks(w http.ResponseWriter, r *http.Request) {

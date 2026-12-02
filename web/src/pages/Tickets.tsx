@@ -20,6 +20,25 @@ export default function Tickets() {
   const [report, setReport] = useState({ session_id: '', category: '辱骂攻击', detail: '' })
   const [decisionTarget, setDecisionTarget] = useState<Appeal | null>(null)
   const [reviewNote, setReviewNote] = useState('')
+  // v3.48 证据调阅：三道闸门（管理员身份 / 指定工单 / 调阅理由），理由随审计入链。
+  const [evCase, setEvCase] = useState<SafetyCase | null>(null)
+  const [evReason, setEvReason] = useState('')
+  const [evidence, setEvidence] = useState<any[] | null>(null)
+
+  async function fetchEvidence() {
+    if (!evCase) return
+    if (evReason.trim().length < 8) {
+      toast('请填写调阅理由', '至少 8 个字，说明调阅依据；理由将随审计入链', 'error')
+      return
+    }
+    setBusy('evidence')
+    try {
+      const out = await get<any>(`/api/v1/safety/evidence?case_id=${evCase.id}&reason=${encodeURIComponent(evReason.trim())}`)
+      setEvidence(out.items || [])
+      toast('调阅已留痕', `本次调阅理由与 ${ (out.items || []).length } 条证据清单已写入审计链`)
+    } catch (e) { toast('调阅失败', (e as Error).message, 'error') }
+    finally { setBusy('') }
+  }
 
   const load = useCallback(async () => {
     const [c, s, a] = await Promise.all([
@@ -125,7 +144,7 @@ export default function Tickets() {
         <Card title={isAdmin ? '全部举报工单' : '我的举报'} note="显示提交类别与人工审核结论">
           {cases.length === 0 ? <Empty text="暂无举报工单" /> : (
             <div className="table-wrap"><table>
-              <thead><tr><th>工单</th><th>类别</th><th>来源</th><th>处置</th><th>时间</th></tr></thead>
+              <thead><tr><th>工单</th><th>类别</th><th>来源</th><th>处置</th><th>时间</th>{isAdmin && <th>证据</th>}</tr></thead>
               <tbody>{cases.slice(0, 12).map((c) => (
                 <tr key={c.id}>
                   <td className="mono tiny">{c.id.slice(0, 16)}</td>
@@ -133,6 +152,7 @@ export default function Tickets() {
                   <td>{c.source === 'report' ? '用户举报' : c.source === 'machine' ? '机审' : c.source}</td>
                   <td><Badge text={stateName[c.decision] || c.decision} tone={stateBadge(c.decision)} /></td>
                   <td className="tiny dim">{fmtTime(c.created_at)}</td>
+                  {isAdmin && <td><button className="btn btn-sm" onClick={() => { setEvCase(c); setEvReason(''); setEvidence(null) }}>调阅</button></td>}
                 </tr>
               ))}</tbody>
             </table></div>
@@ -191,6 +211,37 @@ export default function Tickets() {
             <textarea rows={4} value={reason} onChange={(e) => setReason(e.target.value)} placeholder="请说明你认为处置不当的具体理由，便于人工复核" />
           </div>
           <Notice tone="warn">申诉由管理员人工复核，不会自动撤销处置；同一会话同时只允许一条待复核申诉。</Notice>
+        </Modal>
+      )}
+
+      {evCase && (
+        <Modal title="证据调阅" onClose={() => { setEvCase(null); setEvidence(null) }}>
+          <div className="small muted" style={{ lineHeight: 2 }}>
+            <div>工单：<span className="mono">{evCase.id}</span>（{evCase.category}）</div>
+            <div className="tiny">调阅受三道闸门约束：管理员身份 · 仅该工单 · 必须说明理由；理由与本次调阅会写入审计链（谁、何时、为何、看了几条）。</div>
+          </div>
+          <div className="field mt-16">
+            <label>调阅理由（≥ 8 字，随审计入链）</label>
+            <input value={evReason} onChange={(e) => setEvReason(e.target.value)}
+              placeholder="例如：复核该工单申诉，需核对举报内容与机审凭据" />
+          </div>
+          <div className="spread mt-16">
+            <button className="btn btn-primary" disabled={busy === 'evidence'} onClick={fetchEvidence}>
+              {busy === 'evidence' ? '调阅中…' : '调阅证据'}
+            </button>
+          </div>
+          {evidence && (
+            <div className="review-list mt-16">
+              {evidence.length === 0 ? <Empty text="该工单暂无证据记录" /> : evidence.map((e) => (
+                <div className="review-item small" key={e.id}>
+                  <div className="spread"><span className="mono tiny">{e.id}</span>
+                    <span className="tiny dim">{fmtTime(e.created_at)}</span></div>
+                  <div className="tiny mono mt-8">sha256: {String(e.sha256).slice(0, 32)}…</div>
+                  <div className="tiny mono dim mt-8">{e.object_key} · 保留至 {fmtTime(e.retention_until)}</div>
+                </div>
+              ))}
+            </div>
+          )}
         </Modal>
       )}
 

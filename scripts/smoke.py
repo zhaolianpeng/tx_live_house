@@ -23,6 +23,7 @@ import os
 import random
 import re
 import socket
+from urllib.parse import quote
 import struct
 import sys
 import threading
@@ -422,7 +423,11 @@ def main():
     code, room_state = call("GET", f"/api/v1/rooms/{room_id}", token=demo_token)
     check("断流同步关闭媒体房间", room_state.get("data", {}).get("closed") is True)
 
-    code, ev = call("GET", "/api/v1/safety/evidence", token=admin_token)
+    # v3.48 起证据调阅必须指定工单 + 理由：先取工单再按案调阅。
+    code, ev_cases = call("GET", "/api/v1/safety/cases", token=admin_token)
+    ev_case_id = next((c["id"] for c in ev_cases.get("data", {}).get("items", [])), "")
+    code, ev = call("GET", "/api/v1/safety/evidence?case_id=" + ev_case_id +
+                    "&reason=" + quote("复核该工单断流处置，核对证据链"), token=admin_token)
     evs = ev.get("data", {}).get("items", [])
     check("证据哈希链留痕", len(evs) >= 1 and "prev_hash" in evs[0] and "hash" in evs[0])
 
@@ -1084,6 +1089,44 @@ def main():
                       {"decision": "dismiss", "note": "复核维持原处置"}, admin_token)
     check("v3.47 保守方向结论单人即生效", code == 200 and up47.get("data", {}).get("state") == "rejected",
           f"code={code}")
+
+    # ---------------- v3.48 证据调阅权限隔离 ----------------
+    print("\n  -- v3.48 证据调阅权限隔离 --")
+
+    # 证据是工单里最敏感的内容（举报凭据 + 机审留存）：v1.4 防住了「证据被改」，
+    # v3.48 收口「证据被看」——三道闸门：管理员身份 / 仅指定工单 / 必须说明理由。
+    # 普通用户（主播也是普通用户视角）不可直读证据库：host_token 是活跃的有效登录态，
+    # 403 只能来自 safety 的身份闸门（网关不会对有效登录态回 401）。
+    code, ev48 = call("GET", "/api/v1/safety/evidence")
+    check("v3.48 匿名不可调阅证据库", code in (401, 403), f"code={code}")
+    code, ev48b = call("GET", "/api/v1/safety/evidence?case_id=" + rep_id + "&reason=" + quote("当事人想核对举报凭据"),
+                       token=host_token)
+    check("v3.48 普通用户不可直读证据库", code == 403,
+          f"code={code} msg={ev48b.get('message')}")
+    code, _ = call("GET", "/api/v1/safety/evidence", token=admin_token)
+    check("v3.48 全量倒出证据被拒（最小化：必须指定工单）", code == 400, f"code={code}")
+    code, _ = call("GET", f"/api/v1/safety/evidence?case_id={rep_id}", token=admin_token)
+    check("v3.48 无理由调阅被拒", code == 400, f"code={code}")
+    code, _ = call("GET", "/api/v1/safety/evidence?case_id=" + rep_id + "&reason=" + quote("看看"), token=admin_token)
+    check("v3.48 调阅理由不足 8 字被拒", code == 400, f"code={code}")
+
+    code, ev48c = call("GET", f"/api/v1/safety/evidence?case_id={rep_id}&reason=" + quote("复核该工单申诉需要核对举报凭据"),
+                       token=admin_token)
+    check("v3.48 合法调阅返回该案证据（理由回显）", code == 200
+          and int(ev48c.get("data", {}).get("total") or 0) >= 1
+          and bool(ev48c.get("data", {}).get("reason")), f"code={code}")
+
+    # 调阅行为本身入审计链：谁、哪案、几条、为何（evidence.access）。
+    code, log48 = call("GET", "/api/v1/risk/audit-log?limit=300", token=admin_token)
+    check("v3.48 调阅已写入审计链", code == 200 and any(
+        a.get("action") == "evidence.access" and a.get("target") == rep_id
+        for a in log48.get("data", {}).get("items", [])), f"code={code}")
+
+    # 工单列表默认收窄：非管理员不传 scope 参数也只能看自己发起的举报。
+    code, mine48 = call("GET", "/api/v1/safety/cases", token=demo_token)
+    oth48 = [x for x in mine48.get("data", {}).get("items", []) if x.get("reporter_id") not in ("", demo_uid)]
+    check("v3.48 工单列表默认收窄到本人", code == 200 and len(oth48) == 0,
+          f"total={mine48.get('data', {}).get('total')} leaked={len(oth48)}")
 
     code, chain3 = call("GET", "/api/v1/risk/audit-verify", token=admin_token)
     check("v1.3 全链路后审计哈希链仍完整", code == 200
