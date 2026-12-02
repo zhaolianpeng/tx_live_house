@@ -29,6 +29,10 @@ export default function Login() {
   // （手机号 + 口令 + 短信验证码三因子）——冷静期是给反悔用的，不是给断联用的。
   const [closingOpen, setClosingOpen] = useState(false)
   const [closeCode, setCloseCode] = useState('')
+  // v3.52 登录锁定：登录 429 时就地展开自助解锁面板（三因子提前解锁，
+  // 不强制换密）——锁定的代价止于「再验一次身份」。
+  const [lockedOpen, setLockedOpen] = useState(false)
+  const [unlockCode, setUnlockCode] = useState('')
 
   // 「获取验证码」按钮的倒计时（服务端另有 60s 冷却与 5 次/日限额，前端只是提示）。
   useEffect(() => {
@@ -103,11 +107,15 @@ export default function Login() {
       }
       await finish(data.token as string, data.user as User)
     } catch (e) {
-      const d = (e as Error & { data?: { account_closing?: boolean } }).data || {}
+      const d = (e as Error & { data?: { account_closing?: boolean }; status?: number }).data || {}
       if (d.account_closing) {
         // v3.50：账号在注销冷静期——给出撤销通道而不是一句冷冰冰的拒绝。
         setClosingOpen(true)
         toast('账号处于注销冷静期', '可凭短信验证码撤销注销并恢复账号；冷静期结束后将匿名化且无法恢复', 'error')
+      } else if ((e as Error & { status?: number }).status === 429) {
+        // v3.52：登录锁定——就地展开自助解锁通道，正常用户不必干等锁定期。
+        setLockedOpen(true)
+        toast('账号已临时锁定', '若这是你本人的操作失误，可凭短信验证码提前解锁；无法核实身份的尝试请等待锁定期结束', 'error')
       } else {
         toast('操作失败', (e as Error).message, 'error')
       }
@@ -138,6 +146,41 @@ export default function Login() {
       await submit()
     } catch (e) {
       toast('撤销失败', (e as Error).message, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // v3.52 解锁第一步：手机号 + 口令申领验证码（未锁定时服务端不投递）。
+  async function sendGuardUnlockCode() {
+    try {
+      const out = await post<{ sent: boolean; locked: boolean; retry_after?: number }>(
+        '/api/v1/auth/guard/unlock/request', { phone, password })
+      if (out.retry_after) {
+        setCooldown(out.retry_after)
+        toast('稍后再试', `同一手机号 ${out.retry_after} 秒后可重新获取验证码`, 'error')
+      } else if (!out.locked) {
+        toast('账号未锁定', '账号当前没有登录锁定，直接登录即可', 'ok')
+      } else {
+        setCooldown(60)
+        toast('验证码已发送', '5 分钟内有效；输入后即可提前解锁，无需等待锁定期结束')
+      }
+    } catch (e) {
+      toast('发送失败', (e as Error).message, 'error')
+    }
+  }
+
+  // v3.52 解锁第二步：三因子确认后锁定解除（口令不换、凭证不轮换），直接重新登录。
+  async function submitGuardUnlock() {
+    setBusy(true)
+    try {
+      await post('/api/v1/auth/guard/unlock/confirm', { phone, password, code: unlockCode })
+      setLockedOpen(false)
+      setUnlockCode('')
+      toast('锁定已解除', '正在为你重新登录', 'ok')
+      await submit()
+    } catch (e) {
+      toast('解锁失败', (e as Error).message, 'error')
     } finally {
       setBusy(false)
     }
@@ -386,6 +429,39 @@ export default function Login() {
                   </button>
                   <div className="tiny dim mt-8">
                     申领与撤销都会写入审计；错口令、错验证码与登录失败共用同一份计数与锁定策略。
+                  </div>
+                </div>
+              )}
+              {lockedOpen && tab === 'login' && !closingOpen && (
+                <div className="mt-16">
+                  <Notice>
+                    <strong>账号因连续登录失败被临时锁定</strong>：锁定期间即使口令正确也无法登录（防止攻击者用撞到的口令绕过锁定）。
+                    若这是你本人的操作失误，可凭手机号、口令与短信验证码<strong>提前解锁</strong>——口令保持不变，其它设备不受影响。
+                    无法完成验证请等待锁定期结束后重试。
+                  </Notice>
+                  <div className="field mt-8">
+                    <label>短信验证码</label>
+                    <div className="row">
+                      <input value={unlockCode} onChange={(e) => setUnlockCode(e.target.value)}
+                        placeholder="6 位验证码" style={{ flex: 1 }} inputMode="numeric"
+                        autoComplete="one-time-code"
+                        onKeyDown={(e) => e.key === 'Enter' && submitGuardUnlock()} />
+                      <button className="btn btn-sm" disabled={cooldown > 0 || phone.length < 11 || password.length < 8}
+                        onClick={sendGuardUnlockCode}>
+                        {cooldown > 0 ? `${cooldown}s 后重发` : '获取验证码'}
+                      </button>
+                    </div>
+                  </div>
+                  <button className="btn btn-primary btn-block" onClick={submitGuardUnlock}
+                    disabled={busy || !unlockCode || !password}>
+                    {busy ? '处理中…' : '验证并提前解锁'}
+                  </button>
+                  <button className="btn btn-block mt-8" disabled={busy} onClick={() => setLockedOpen(false)}>
+                    收起解锁面板
+                  </button>
+                  <div className="tiny dim mt-8">
+                    解锁会写入审计并通知你本人；若锁定不是你造成的（有人试图登录你的账号），解锁面板反而多了一个
+                    让你收到提醒的渠道——收到非本人操作的通知请立即修改密码。
                   </div>
                 </div>
               )}

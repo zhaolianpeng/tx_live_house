@@ -144,6 +144,9 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/auth/change-password", s.changePassword)
 	mux.HandleFunc("POST /api/v1/auth/password-reset/request", s.requestPasswordReset)
 	mux.HandleFunc("POST /api/v1/auth/password-reset/confirm", s.confirmPasswordReset)
+	// v3.52 登录锁定的自助提前解锁：被锁用户没有登录态，两步必须匿名可达。
+	mux.HandleFunc("POST /api/v1/auth/guard/unlock/request", s.requestGuardUnlock)
+	mux.HandleFunc("POST /api/v1/auth/guard/unlock/confirm", s.confirmGuardUnlock)
 	// v3.10 吊销：让本账号在所有设备上的旧 token 立即失效（不改口令也能自救）。
 	mux.HandleFunc("POST /api/v1/auth/logout-all", s.logoutAll)
 	// v3.12 两步验证：绑定与停用需要登录态；verify 必须匿名可达

@@ -1297,6 +1297,59 @@ def main():
     code, d = call("GET", "/api/v1/risk/audit/mine", token=admin_token)
     check("v3.51 管理员可读本人时间线（无全量特权）", code == 200, f"code={code}")
 
+    # ---------------- v3.52 登录锁定的自助提前解锁（三因子） ----------------
+    print("\n  -- v3.52 登录锁定自助提前解锁 --")
+    # 未锁定申领：诚实告知，不投递验证码。
+    nu_phone = "13920000004"
+    call("POST", "/api/v1/auth/register",
+         {"phone": nu_phone, "password": "Unlock@42Qm", "nickname": "未锁定"})
+    code, d = call("POST", "/api/v1/auth/guard/unlock/request",
+                   {"phone": nu_phone, "password": "Unlock@42Qm"})
+    check("v3.52 未锁定申领不投递（sent=false）", code == 200
+          and d.get("data", {}).get("sent") is False, f"code={code}")
+
+    gu_phone = "13920000003"
+    call("POST", "/api/v1/auth/register",
+         {"phone": gu_phone, "password": "Unlock@42Qm", "nickname": "解锁测试"})
+    gu_code = 0
+    for _ in range(5):
+        code, d = call("POST", "/api/v1/auth/login", {"phone": gu_phone, "password": "Wrong@42Qm"})
+        gu_code = code
+    check("v3.52 连续错口令触发锁定（429）", gu_code == 429, f"last_code={gu_code}")
+    code, d = call("POST", "/api/v1/auth/login", {"phone": gu_phone, "password": "Unlock@42Qm"})
+    check("v3.52 锁定期间正确口令也被拒", code == 429, f"code={code}")
+
+    # 申领：错口令 401 → 正确口令发码（两步均匿名可达）。
+    code, d = call("POST", "/api/v1/auth/guard/unlock/request",
+                   {"phone": gu_phone, "password": "Wrong@42Qm"})
+    check("v3.52 解锁申领错口令 401", code == 401, f"code={code}")
+    code, d = call("POST", "/api/v1/auth/guard/unlock/request",
+                   {"phone": gu_phone, "password": "Unlock@42Qm"})
+    check("v3.52 解锁申领正确口令放行", code == 200
+          and d.get("data", {}).get("locked") is True, f"code={code}")
+    gu_sms = last_sms_code(gu_phone, scene="guard_unlock")
+    check("v3.52 投递 guard_unlock 场景验证码", bool(gu_sms))
+
+    # 确认：错码 401 → 正码三因子解锁。
+    code, d = call("POST", "/api/v1/auth/guard/unlock/confirm",
+                   {"phone": gu_phone, "password": "Unlock@42Qm", "code": "000000"})
+    check("v3.52 错验证码确认 401", code == 401, f"code={code}")
+    code, d = call("POST", "/api/v1/auth/guard/unlock/confirm",
+                   {"phone": gu_phone, "password": "Unlock@42Qm", "code": gu_sms})
+    check("v3.52 三因子提前解锁成功", code == 200
+          and d.get("data", {}).get("unlocked") is True, f"code={code}")
+
+    # 不换口令直接重新登录（凭证不轮换是本通道的核心价值）。
+    code, d = call("POST", "/api/v1/auth/login", {"phone": gu_phone, "password": "Unlock@42Qm"})
+    gu_tok = d.get("data", {}).get("token", "")
+    check("v3.52 解锁后不换口令直接登录", code == 200 and bool(gu_tok), f"code={code}")
+
+    # 解锁动作入本人安全时间线（联动 v3.51 的透明权视图）。
+    code, d = call("GET", "/api/v1/risk/audit/mine", token=gu_tok)
+    acts = [x.get("action") for x in d.get("data", {}).get("items", [])]
+    check("v3.52 解锁动作写入本人安全时间线", code == 200
+          and "auth.login.unlock_self" in acts, str(acts))
+
     code, chain3 = call("GET", "/api/v1/risk/audit-verify", token=admin_token)
     check("v1.3 全链路后审计哈希链仍完整", code == 200
           and chain3.get("data", {}).get("valid") is True,

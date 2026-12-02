@@ -44,7 +44,8 @@ import (
 // false = 仅 target 是本人（管理员动作：做在我身上的，不是我做出去的）。
 var securityEventActions = map[string]bool{
 	// 登录与网段。
-	"auth.login.new_net": true,
+	"auth.login.new_net":     true,
+	"auth.login.unlock_self": true, // v3.52 三因子自助提前解锁（本人动作）
 	// 口令生命周期。
 	"auth.password.change": true,
 	"auth.password.reset":  true,

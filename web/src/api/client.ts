@@ -417,8 +417,10 @@ export async function api<T = any>(path: string, init?: {
   if (!res.ok || (json.code !== undefined && json.code !== 0)) {
     // v3.50：错误也把 data 带出去——登录 403 的 account_closing 标记、
     // mfa_stepup_required 等引导信息都在 data 里，调用方据此切换界面分支。
-    const err = new Error(json.message || '请求失败 (HTTP ' + res.status + ')') as Error & { data?: any }
+    // v3.52：同时带 status——登录 429（锁定）据此就地展开自助解锁面板。
+    const err = new Error(json.message || '请求失败 (HTTP ' + res.status + ')') as Error & { data?: any; status?: number }
     err.data = json.data
+    err.status = res.status
     throw err
   }
   return json.data as T

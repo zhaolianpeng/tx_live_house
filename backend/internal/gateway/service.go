@@ -186,7 +186,10 @@ func publicPath(r *http.Request) bool {
 			"/api/v1/auth/mfa/recovery-request", "/api/v1/auth/mfa/recovery-confirm",
 			// v3.50 注销冷静期撤销：当事人 token 已在申请注销时全部吊销，
 			// 撤销通道必须匿名可达（手机号 + 口令 + 短信验证码三因子自证身份）。
-			"/api/v1/auth/account-close/code", "/api/v1/auth/account-close/cancel":
+			"/api/v1/auth/account-close/code", "/api/v1/auth/account-close/cancel",
+			// v3.52 登录锁定的自助提前解锁：被锁用户正是没有登录态的一群人，
+			// 申领与确认两步同样匿名可达（三因子自证身份）。
+			"/api/v1/auth/guard/unlock/request", "/api/v1/auth/guard/unlock/confirm":
 			return true
 		}
 	}
