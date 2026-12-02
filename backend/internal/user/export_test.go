@@ -89,6 +89,14 @@ func newStub(t *testing.T) *stubDownstream {
 				return
 			}
 			ok(map[string]any{"id": "ntf_1", "user_id": uid})
+		case "/internal/messages":
+			// v3.56：本人参与会话的消息（blocked 对端脱敏由 session 侧同源口径处理）。
+			ok(map[string]any{"items": []map[string]any{
+				{"id": "msg_1", "session_id": "ses_1", "from_user_id": uid,
+					"content": "你好，我们开始吧", "state": "approved"},
+				{"id": "msg_2", "session_id": "ses_1", "from_user_id": "usr_peer",
+					"content": "[消息已被内容安全策略拦截]", "state": "blocked"},
+			}, "total": 2})
 		case "/internal/auth/token-version", "/internal/auth/session-revoked":
 			// v3.10/v3.14：user-svc 在吊销后把新版本 / 被踢的 sid 推给网关；
 			// 记录推来的内容才能断言即时生效。
@@ -172,8 +180,8 @@ func TestExportFlowEndToEnd(t *testing.T) {
 	if issued["remaining"].(float64) != 2 {
 		t.Fatalf("首次申领后应剩 2 次，实际 %v", issued["remaining"])
 	}
-	if scope, _ := issued["scope"].([]any); len(scope) != 11 {
-		t.Fatalf("导出清单应为 11 个域（v3.55 补齐网段/设备/通知），实际 %v", issued["scope"])
+	if scope, _ := issued["scope"].([]any); len(scope) != 12 {
+		t.Fatalf("导出清单应为 12 个域（v3.55/3.56 补齐网段/设备/通知/消息），实际 %v", issued["scope"])
 	}
 
 	code, res = call(t, srv, http.MethodGet, "/api/v1/account/export/"+token, "usr_demo", "user")
@@ -182,9 +190,9 @@ func TestExportFlowEndToEnd(t *testing.T) {
 	}
 	out := dataOf(res)
 
-	// ① 聚合内容完整（v3.55：网段/设备/通知三域入副本）
+	// ① 聚合内容完整（v3.55/3.56：网段/设备/通知/消息四域入副本）
 	data, _ := out["data"].(map[string]any)
-	for _, k := range []string{"profile", "orders", "ledger", "sessions", "reviews", "bookings", "favorites", "appeals", "login_nets", "devices", "notifications"} {
+	for _, k := range []string{"profile", "orders", "ledger", "sessions", "reviews", "bookings", "favorites", "appeals", "login_nets", "devices", "notifications", "messages"} {
 		if _, ok := data[k]; !ok {
 			t.Fatalf("导出缺少域 %q", k)
 		}
@@ -244,8 +252,8 @@ func TestExportFlowEndToEnd(t *testing.T) {
 			t.Fatalf("聚合请求必须携带内网令牌（%s）", path)
 		}
 	}
-	if aggregated != 7 {
-		t.Fatalf("应聚合 7 个远端域（账单/会话/评价/预约/收藏/申诉/站内信），实际 %d", aggregated)
+	if aggregated != 8 {
+		t.Fatalf("应聚合 8 个远端域（账单/会话/评价/预约/收藏/申诉/站内信/消息），实际 %d", aggregated)
 	}
 }
 

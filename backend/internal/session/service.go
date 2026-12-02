@@ -97,6 +97,8 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/sessions/{id}/messages", s.listMessages)
 	mux.HandleFunc("POST /internal/sessions/{id}/terminate", s.terminate)
 	mux.HandleFunc("GET /internal/sessions", s.listAll)
+	// v3.56 会话消息入导出副本：按 uid 聚合本人参与会话的消息（可见性口径同 listMessages）。
+	mux.HandleFunc("GET /internal/messages", s.internalMessagesByUser)
 	mux.HandleFunc("GET /internal/sessions/{id}", s.internalGet)
 	mux.HandleFunc("GET /internal/dashboard", s.dashboard)
 	mux.HandleFunc("GET /internal/live", s.liveDashboard)

@@ -35,7 +35,7 @@ const exportNote = "本导出仅包含平台内与你本人相关的业务数据
 // exportScope 是导出包含的域，同时作为响应里的清单供用户核对完整性。
 // v3.55 补齐登录网段、设备列表、站内信——v3.13/3.14 之后平台持有的
 // 个人数据不再游离在可携带权之外。
-var exportScope = []string{"profile", "orders", "ledger", "sessions", "reviews", "bookings", "favorites", "appeals", "login_nets", "devices", "notifications"}
+var exportScope = []string{"profile", "orders", "ledger", "sessions", "reviews", "bookings", "favorites", "appeals", "login_nets", "devices", "notifications", "messages"}
 
 var (
 	errExportUsed  = errors.New("export ticket already used")
@@ -65,6 +65,9 @@ type (
 	}
 	exportNotifications struct {
 		Items []shared.Notification `json:"items"`
+	}
+	exportMessages struct {
+		Items []shared.Message `json:"items"`
 	}
 )
 
@@ -391,6 +394,12 @@ func (s *Service) aggregate(ctx context.Context, u shared.User) (map[string]any,
 	if err := shared.GetAs(ctx, "notify", "/internal/notifications?uid="+url.QueryEscape(uid), uid, asRole, &notifs); err != nil {
 		return nil, nil, fmt.Errorf("站内信：%w", err)
 	}
+	// v3.56 会话消息：对话也是数据主体的话，可见性口径由 session 侧与
+	// listMessages 同源（blocked 对端只见拦截提示，导出不成为旁门）。
+	var msgs exportMessages
+	if err := shared.GetAs(ctx, "session", "/internal/messages?uid="+url.QueryEscape(uid), uid, asRole, &msgs); err != nil {
+		return nil, nil, fmt.Errorf("会话消息：%w", err)
+	}
 
 	data := map[string]any{
 		"profile":       u.ExportView(),
@@ -404,12 +413,14 @@ func (s *Service) aggregate(ctx context.Context, u shared.User) (map[string]any,
 		"login_nets":    loginNets,
 		"devices":       devices,
 		"notifications": notifs.Items,
+		"messages":      msgs.Items,
 	}
 	counts := map[string]int{
 		"orders": len(bills.Orders), "ledger": len(ledger), "sessions": len(sessions.Items),
 		"reviews": len(reviews.Items), "bookings": len(bookings.Items),
 		"favorites": len(favorites.Items), "appeals": len(appeals.Items),
 		"login_nets": len(loginNets), "devices": len(devices), "notifications": len(notifs.Items),
+		"messages": len(msgs.Items),
 	}
 	return data, counts, nil
 }

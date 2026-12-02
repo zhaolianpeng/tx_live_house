@@ -4505,6 +4505,29 @@ def main():
     check("v3.55 副本数据与 scope 声明一一对应", all(
         k in pd55 for k in scope55), f"scope={scope55}")
 
+    # ---------------- v3.56 会话消息入导出副本（对话也是数据主体的话） ----------------
+    print("\n  -- v3.56 会话消息入导出 --")
+    # host 用户的导出限额独立；其参与的 sid3 会话含 demo 发的 blocked 消息。
+    code, d = call("POST", "/api/v1/account/export", {}, host_token)
+    e56_tok = d.get("data", {}).get("token", "")
+    scope56 = d.get("data", {}).get("scope", [])
+    check("v3.56 导出清单声明 messages 域", code in (200, 201)
+          and "messages" in scope56, f"code={code}")
+    code, pack56 = call("GET", f"/api/v1/account/export/{e56_tok}", token=host_token)
+    pm56 = pack56.get("data", {}).get("data", {}).get("messages", [])
+    check("v3.56 副本含本人参与会话的消息", code == 200
+          and isinstance(pm56, list) and len(pm56) >= 2, f"n={len(pm56)}")
+    # 可见性口径与在线列表同源：blocked 消息对参与的对端只见拦截提示，
+    # approved 原文可见——导出不成为绕过内容安全口径的旁门。
+    blocked_leak = [x for x in pm56 if x.get("state") == "blocked"
+                    and x.get("from_user_id") == "usr_demo"
+                    and "转账" in str(x.get("content", ""))]
+    approved_ok = any(x.get("state") == "approved" and "先说说你的困扰" in str(x.get("content", ""))
+                      for x in pm56)
+    check("v3.56 blocked 消息在副本中对端脱敏、approved 原文可见",
+          not blocked_leak and approved_ok,
+          f"leak={len(blocked_leak)} approved={approved_ok}")
+
     # ---------------- v3.42 幂等键归档 ----------------
     print("\n  -- v3.42 幂等键归档 --")
 

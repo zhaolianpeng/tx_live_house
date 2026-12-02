@@ -1,6 +1,8 @@
 package session
 
 import (
+	"sort"
+
 	"fmt"
 	"net/http"
 	"strings"
@@ -150,6 +152,40 @@ func (s *Service) listMessages(w http.ResponseWriter, r *http.Request) {
 			items[i].Content = "[消息已被内容安全策略拦截]"
 		}
 	}
+	shared.OK(w, r, map[string]any{"items": items, "total": len(items)})
+}
+
+// v3.56 会话消息入导出副本：对话也是数据主体的话。
+// 可携带权（v3.55 收口到 11 域）遗留的一块：消息文本一直不在副本里，
+// 但它是用户发表的内容——用户应当可以带走自己参与的对话。
+// 可见性口径与 listMessages 完全一致：被拦截的消息仅发送者可见原文，
+// 对端（含导出副本）只见拦截提示——导出不成为绕过内容安全口径的旁门。
+func (s *Service) internalMessagesByUser(w http.ResponseWriter, r *http.Request) {
+	uid := strings.TrimSpace(r.URL.Query().Get("uid"))
+	if uid == "" {
+		shared.Fail(w, r, http.StatusBadRequest, "缺少 uid 参数")
+		return
+	}
+	// 本人参与的会话（用户端或主播端视角都算参与者）。
+	// 注意 ProviderID 是服务者档案 ID（prv_*），参与者用户 ID 是 ProviderUserID。
+	mine := make(map[string]bool)
+	for _, sess := range s.sessions.List() {
+		if sess.UserID == uid || sess.ProviderUserID == uid {
+			mine[sess.ID] = true
+		}
+	}
+	items := s.messages.Find(func(v shared.Message) bool { return mine[v.SessionID] })
+	for i := range items {
+		if items[i].State == "blocked" && items[i].FromUserID != uid {
+			items[i].Content = "[消息已被内容安全策略拦截]"
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].SessionID != items[j].SessionID {
+			return items[i].SessionID < items[j].SessionID
+		}
+		return items[i].CreatedAt < items[j].CreatedAt
+	})
 	shared.OK(w, r, map[string]any{"items": items, "total": len(items)})
 }
 
