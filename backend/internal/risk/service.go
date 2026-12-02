@@ -69,6 +69,8 @@ func (s *Service) seedRules() {
 func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /internal/audit", s.appendAudit)
 	mux.HandleFunc("GET /api/v1/risk/audit-log", s.listAudit)
+	// v3.51 账号安全活动时间线：审计链的本人视图（白名单动作 + 主体过滤 + 字段级脱敏）。
+	mux.HandleFunc("GET /api/v1/risk/audit/mine", s.listMySecurityEvents)
 	mux.HandleFunc("GET /api/v1/risk/audit-verify", s.verifyAudit)
 	mux.HandleFunc("POST /api/v1/risk/evaluate", s.evaluate)
 	mux.HandleFunc("GET /api/v1/risk/rules", s.listRules)

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
   get, post, fmtFen, fmtTime, categoryName, stateName, stateBadge, bookingStateName, appealStateName, auth,
+  securityEventName,
 } from '../api/client'
-import type { User, Order, Session, Review, Booking, Favorite, Provider, Appeal } from '../api/client'
+import type { User, Order, Session, Review, Booking, Favorite, Provider, Appeal, SecurityEvent } from '../api/client'
 import { useApp } from '../context'
 import { PageHead, Notice, Badge, Card, StatCard, Empty } from '../components/ui'
 
@@ -263,6 +264,19 @@ export default function Account() {
     setDevices(out ? out.sessions || [] : null)
   }, [])
   useEffect(() => { loadDevices() }, [loadDevices, tick])
+
+  // ---------------- v3.51 账号安全活动时间线（数据主体透明权） ----------------
+  // 审计链的本人视图：改密、MFA 启停、设备吊销、注销申请这些「发生在
+  // 我的账号上的事」不再散落在站内信里。服务端按主体过滤 + 白名单动作，
+  // 哈希字段不下发——验链是管理端职责，这里只做「看得见」。
+  const [secEvents, setSecEvents] = useState<SecurityEvent[] | null>(null)
+
+  const loadSecEvents = useCallback(async () => {
+    const out = await get<{ items: SecurityEvent[] }>('/api/v1/risk/audit/mine?limit=100')
+      .catch(() => null)
+    setSecEvents(out ? out.items || [] : null)
+  }, [])
+  useEffect(() => { loadSecEvents() }, [loadSecEvents, tick])
 
   async function revokeDevice(sid: string) {
     if (!window.confirm('确定移除这台设备吗？该设备的登录状态会立即失效，需要重新登录。')) return
@@ -772,6 +786,35 @@ export default function Account() {
           <button className="btn" disabled={busy === 'logout-all'} onClick={doLogoutAll}>
             {busy === 'logout-all' ? '处理中…' : '退出所有其它设备'}
           </button>
+        </div>
+      </Card>
+
+      <Card title="安全活动时间线" className="mt-16"
+        note="v3.51：发生在你账号上的安全事件——改密、两步验证、设备吊销、注销申请——都在这里可查（数据主体透明权）">
+        {secEvents === null ? (
+          <div className="small dim mt-12">加载中…</div>
+        ) : secEvents.length === 0 ? (
+          <Empty text="还没有安全事件记录" />
+        ) : (
+          <div className="table-wrap mt-12"><table>
+            <thead>
+              <tr><th>时间</th><th>事件</th><th>详情</th></tr>
+            </thead>
+            <tbody>
+              {secEvents.map((ev) => (
+                <tr key={ev.id}>
+                  <td className="tiny dim" style={{ whiteSpace: 'nowrap' }}>{fmtTime(ev.created_at)}</td>
+                  <td><strong>{securityEventName[ev.action.replace(/\./g, '_')] || ev.action}</strong></td>
+                  <td className="tiny dim mono" style={{ wordBreak: 'break-all' }}>{ev.payload || '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table></div>
+        )}
+        <div className="tiny dim mt-8">
+          记录来自平台审计哈希链（只读、不可篡改、不可删除）：包含<strong>你本人执行的</strong>与<strong>执行在你账号上的</strong>
+          安全动作——例如管理员停用两步验证这类操作也会如实显示。登录成功本身不在此列（详见上方「最近登录网段」）；
+          完整数据副本走「个人数据导出」。若看到你不认识的事件，请立即修改密码并退出所有其它设备。
         </div>
       </Card>
 

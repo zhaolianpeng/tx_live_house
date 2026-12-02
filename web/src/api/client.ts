@@ -321,6 +321,40 @@ export interface AuditLog {
   created_at: string
 }
 
+// ---------------- v3.51 账号安全活动时间线（数据主体透明权） ----------------
+//
+// 审计链的本人视图：白名单动作 + 主体过滤，payload 为审计原文
+//（手机号已掩码、网段而非完整 IP）。哈希字段不下发——验链是管理端职责。
+
+export interface SecurityEvent {
+  id: string
+  action: string
+  payload: string
+  created_at: string
+}
+
+export const securityEventName: Record<string, string> = {
+  auth_login_new_net: '新网段登录',
+  auth_password_change: '修改密码',
+  auth_password_reset: '重置密码（忘记密码通道）',
+  auth_mfa_enable: '启用两步验证',
+  auth_mfa_disable: '停用两步验证',
+  auth_mfa_recovery_used: '使用恢复码登录',
+  auth_mfa_recovery_reset: '重置恢复码',
+  auth_mfa_step_up: '敏感操作二次验证',
+  auth_mfa_admin_disable: '两步验证被管理员停用',
+  admin_mfa_disable: '两步验证被管理员停用',
+  auth_session_revoke: '移除登录设备',
+  auth_token_revoke: '退出所有其它设备',
+  account_close: '申请注销账号',
+  account_close_cancel: '撤销注销',
+  account_purged: '账号已注销并匿名化',
+  account_export_issue: '申领个人数据导出',
+  account_export_download: '下载个人数据副本',
+  kyc_submit: '提交实名认证',
+  user_role_grant_provider: '升级为主播角色',
+}
+
 export interface Notification {
   id: string
   user_id: string

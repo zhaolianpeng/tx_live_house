@@ -1232,6 +1232,71 @@ def main():
     code, d = call("POST", "/api/v1/account/close", {"confirm_phone": "13800000000"}, admin_token)
     check("v3.50 管理员账号不可自助注销", code == 403, f"code={code}")
 
+    # ---------------- v3.51 账号安全活动时间线（数据主体透明权） ----------------
+    print("\n  -- v3.51 账号安全活动时间线 --")
+    ev_phone = "13920000002"
+    call("POST", "/api/v1/auth/register",
+         {"phone": ev_phone, "password": "Event@42Qm", "nickname": "时间线测试"})
+    code, d = call("POST", "/api/v1/auth/login", {"phone": ev_phone, "password": "Event@42Qm"})
+    ev_tok = d.get("data", {}).get("token", "")
+    check("v3.51 时间线测试账号注册并登录", code == 200 and bool(ev_tok))
+
+    # 匿名不可见：透明权属于数据主体本人，不属于匿名访问者。
+    code, d = call("GET", "/api/v1/risk/audit/mine")
+    check("v3.51 匿名不可读安全时间线", code in (401, 403), f"code={code}")
+
+    # 现场造四类事件：改密 → 导出申领 → 注销申请 → 三因子撤销。
+    code, d = call("POST", "/api/v1/auth/change-password",
+                   {"old_password": "Event@42Qm", "new_password": "Event@43Qm"}, ev_tok)
+    ev_tok = d.get("data", {}).get("token", "") or ev_tok
+    check("v3.51 造事件：修改密码", code == 200, f"code={code}")
+    code, d = call("POST", "/api/v1/account/export", {}, ev_tok)
+    check("v3.51 造事件：申领个人数据导出", code in (200, 201), f"code={code}")
+    code, d = call("POST", "/api/v1/account/close", {"confirm_phone": ev_phone}, ev_tok)
+    check("v3.51 造事件：申请注销", code == 200
+          and d.get("data", {}).get("status") == "closing", f"code={code}")
+    call("POST", "/api/v1/auth/account-close/code",
+         {"phone": ev_phone, "password": "Event@43Qm"})
+    ev_sms = last_sms_code(ev_phone, scene="account_close")
+    code, d = call("POST", "/api/v1/auth/account-close/cancel",
+                   {"phone": ev_phone, "password": "Event@43Qm", "code": ev_sms})
+    check("v3.51 造事件：三因子撤销注销", code == 200, f"code={code}")
+    code, d = call("POST", "/api/v1/auth/login", {"phone": ev_phone, "password": "Event@43Qm"})
+    ev_tok = d.get("data", {}).get("token", "")
+    check("v3.51 撤销后重新登录", code == 200 and bool(ev_tok))
+
+    # 本人视图：四类事件齐全、无哈希字段、全部在白名单内。
+    code, d = call("GET", "/api/v1/risk/audit/mine", token=ev_tok)
+    items = d.get("data", {}).get("items", [])
+    acts = [x.get("action", "") for x in items]
+    check("v3.51 四类安全事件齐全（改密/导出/注销/撤销）", code == 200 and all(
+        a in acts for a in ("auth.password.change", "account.export.issue",
+                            "account.close", "account.close_cancel")),
+        f"n={len(acts)}")
+    check("v3.51 时间线最新在前", bool(acts) and acts[0] == "account.close_cancel",
+          acts[0] if acts else "")
+    check("v3.51 哈希与链序号不透传", all(
+        all(k not in x for k in ("hash", "prev_hash", "seq")) for x in items))
+    check("v3.51 全部动作在安全白名单内（无业务/内部事件）", all(a in {
+        "auth.login.new_net", "auth.password.change", "auth.password.reset",
+        "auth.mfa.enable", "auth.mfa.disable", "auth.mfa.recovery_used",
+        "auth.mfa.recovery_reset", "auth.mfa.step_up", "auth.mfa.admin_disable",
+        "admin.mfa.disable", "auth.session.revoke", "auth.token.revoke",
+        "account.close", "account.close_cancel", "account.purged",
+        "account.export.issue", "account.export.download", "kyc.submit",
+        "user.role.grant_provider",
+    } for a in acts), str(set(acts)))
+
+    # limit 收窄且保持倒序。
+    code, d = call("GET", "/api/v1/risk/audit/mine?limit=2", token=ev_tok)
+    acts2 = [x.get("action", "") for x in d.get("data", {}).get("items", [])]
+    check("v3.51 limit 收窄且保持倒序", code == 200 and len(acts2) == 2
+          and acts2[0] == "account.close_cancel" and acts2[1] == "account.close", str(acts2))
+
+    # 管理员读自己的时间线（同一端点、同一过滤口径，无特权全量视图）。
+    code, d = call("GET", "/api/v1/risk/audit/mine", token=admin_token)
+    check("v3.51 管理员可读本人时间线（无全量特权）", code == 200, f"code={code}")
+
     code, chain3 = call("GET", "/api/v1/risk/audit-verify", token=admin_token)
     check("v1.3 全链路后审计哈希链仍完整", code == 200
           and chain3.get("data", {}).get("valid") is True,
