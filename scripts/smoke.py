@@ -5047,6 +5047,73 @@ def main():
     proc.wait(timeout=5)
     shutil.rmtree(dev_dir, ignore_errors=True)
 
+    # ---------------- v3.65 凭证生命周期闭环（重置清场 passkey + MFA 绑定 step-up） ----------------
+    print("\n  -- v3.65 凭证生命周期闭环 --")
+
+    # ① 绑 passkey → 忘记密码重置 → 旧 passkey 登录 401（清场）→ 新口令登录 200。
+    lc_phone = "13960000001"
+    call("POST", "/api/v1/auth/register",
+         {"phone": lc_phone, "password": "Cycle@42Qm1", "nickname": "凭证生命周期"})
+    code, d = call("POST", "/api/v1/auth/login", {"phone": lc_phone, "password": "Cycle@42Qm1"})
+    lc_token = d.get("data", {}).get("token", "")
+    code, d = call("POST", "/api/v1/auth/webauthn/register/begin", token=lc_token)
+    ch65 = d.get("data") or {}
+    att65, cred65 = c59_attestation()
+    code, d = call("POST", "/api/v1/auth/webauthn/register/finish", {
+        "challenge_id": ch65.get("challenge_id"), "credential_id": c59_b64(cred65),
+        "client_data_json": c59_client_data("webauthn.create", ch65.get("challenge")),
+        "attestation_object": c59_b64(att65), "name": "生命周期钥匙",
+    }, token=lc_token)
+    check("v3.65 前置：passkey 绑定成功", code == 201, f"code={code} msg={d.get('message')}")
+
+    code, d = call("POST", "/api/v1/auth/password-reset/request", {"phone": lc_phone})
+    check("v3.65 重置验证码投递", code == 200 and d.get("data", {}).get("sent") is True, f"code={code}")
+    lc_sms = last_sms_code(lc_phone)
+    check("v3.65 取到重置验证码", bool(lc_sms))
+    code, d = call("POST", "/api/v1/auth/password-reset/confirm",
+                   {"phone": lc_phone, "code": lc_sms, "new_password": "NewPass@42Qm2"})
+    check("v3.65 口令重置成功", code == 200, f"code={code} msg={d.get('message')}")
+
+    # 旧 passkey 登录：begin 正常（防探测），finish 因凭证被清场而 401。
+    code, d = call("POST", "/api/v1/auth/webauthn/login/begin", {"phone": lc_phone})
+    ld65 = d.get("data") or {}
+    check("v3.65 重置后登录质询 allow_credentials 为空（凭证已清场）",
+          code == 200 and not ld65.get("allow_credentials"), f"allow={ld65.get('allow_credentials')}")
+    ad65 = hashlib.sha256(b"localhost").digest() + bytes([0x01]) + struct.pack(">I", 1)
+    code, d = call("POST", "/api/v1/auth/webauthn/login/finish", {
+        "phone": lc_phone, "challenge_id": ld65.get("challenge_id"),
+        "credential_id": c59_b64(cred65),
+        "client_data_json": c59_client_data("webauthn.get", ld65.get("challenge")),
+        "authenticator_data": c59_b64(ad65), "signature": c59_b64(b"\xa2" * 70),
+    })
+    check("v3.65 旧 passkey 登录被拒（清场生效）", code == 401, f"code={code}")
+    code, d = call("POST", "/api/v1/auth/login", {"phone": lc_phone, "password": "NewPass@42Qm2"})
+    check("v3.65 重置后新口令登录正常", code == 200, f"code={code}")
+
+    # ② MFA 用户绑定 passkey 必须持 step-up 票据（防口令被泄者固化绕过 TOTP 的登录方式）。
+    call("POST", "/api/v1/auth/register",
+         {"phone": "13960000002", "password": "MFABind@42Qm", "nickname": "MFA 绑定"})
+    code, d = call("POST", "/api/v1/auth/login", {"phone": "13960000002", "password": "MFABind@42Qm"})
+    mf65_token = d.get("data", {}).get("token", "")
+    code, d = call("POST", "/api/v1/auth/mfa/setup", token=mf65_token)
+    mfa_secret65 = d.get("data", {}).get("secret", "")
+    totp65 = totp_code(mfa_secret65) if mfa_secret65 else ""
+    code, d = call("POST", "/api/v1/auth/mfa/enable", {"code": totp65}, token=mf65_token)
+    check("v3.65 前置：MFA 绑定成功", code == 200, f"code={code} msg={d.get('message')}")
+
+    code, d = call("POST", "/api/v1/auth/webauthn/register/begin", token=mf65_token)
+    check("v3.65 MFA 用户无票据绑 passkey 被拒（mfa_stepup_required）", code == 403
+          and d.get("data", {}).get("mfa_stepup_required") is True, f"code={code} msg={d.get('message')}")
+    # enable 已消耗当前窗口的码，step-up 用下一个窗口的码（防重放）。
+    code, d = call("POST", "/api/v1/auth/mfa/step-up",
+                   {"code": totp_code(mfa_secret65, time.time() + 31)}, token=mf65_token)
+    su65 = (d.get("data") or {}).get("ticket", "")
+    check("v3.65 step-up 票据签发", code == 200 and bool(su65), f"code={code}")
+    code, d = call("POST", "/api/v1/auth/webauthn/register/begin",
+                   token=mf65_token, extra_headers={"X-MFA-StepUp": su65})
+    check("v3.65 持票据绑定 begin 放行", code == 200
+          and bool((d.get("data") or {}).get("challenge_id")), f"code={code}")
+
     # ---------------- v3.42 幂等键归档 ----------------
     print("\n  -- v3.42 幂等键归档 --")
 

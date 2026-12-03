@@ -117,13 +117,26 @@ func (s *Service) webauthnRegisterBegin(w http.ResponseWriter, r *http.Request) 
 	}
 	// v3.64 新设备冷却：绑定通行密钥是「把访问固化到一台设备」的动作，
 	// 盗号者拿到口令后最常见的第二步就是绑自己的 passkey——对所有用户
-	// 统一冷却（不豁免 MFA：绑定凭证没有 step-up 闸门可替代）。
+	// 统一冷却。
 	if !s.requireTrustedDevice(w, r, uid, "绑定新的通行密钥") {
 		return
 	}
 	u, ok := s.users.Get(uid)
 	if !ok {
 		shared.Fail(w, r, http.StatusNotFound, "用户不存在")
+		return
+	}
+	// v3.65 MFA step-up：已启用两步验证的用户绑定 passkey 必须刚验过第二因子。
+	// passkey 登录是免第二因子的直达路径——若口令被泄的攻击者可凭口令绑自己的
+	// passkey，等于给账号固化一个绕过 TOTP 的登录方式，MFA 形同虚设。
+	// （绑定本身没有等价于动态码的第二因子，v3.64 的注释在此修正。）
+	if u.MFAEnabled && !requireStepUp(r, uid) {
+		shared.WriteJSON(w, http.StatusForbidden, shared.Envelope{
+			Code:      http.StatusForbidden,
+			Message:   "该账号已启用两步验证：绑定通行密钥前请先调用 POST /api/v1/auth/mfa/step-up 验证动态码，并在请求头 X-MFA-StepUp 携带返回的票据",
+			Data:      map[string]any{"mfa_stepup_required": true},
+			RequestID: shared.RequestID(r),
+		})
 		return
 	}
 	ch := randomBytes(32)

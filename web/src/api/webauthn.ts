@@ -44,12 +44,12 @@ export interface PasskeyCred {
   sign_count: number
 }
 
-/** 注册一把通行密钥（需登录态）。 */
-export async function registerPasskey(name: string): Promise<PasskeyCred> {
+/** 注册一把通行密钥（需登录态；MFA 用户需先验动态码并携带 step-up 票据）。 */
+export async function registerPasskey(name: string, stepUpHeaders?: Record<string, string>): Promise<PasskeyCred> {
   const begin = await post<{
     challenge_id: string; challenge: string; user_handle: string
     rp_id: string; timeout_ms: number
-  }>('/api/v1/auth/webauthn/register/begin', {})
+  }>('/api/v1/auth/webauthn/register/begin', {}, stepUpHeaders)
   const cred = (await navigator.credentials.create({
     publicKey: {
       challenge: b64ToBuf(begin.challenge),

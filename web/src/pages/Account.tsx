@@ -288,6 +288,10 @@ export default function Account() {
   // 并给本人发站内信 + 写审计——「有人删了我的通行密钥」必须被看见。
   const [passkeys, setPasskeys] = useState<PasskeyCred[] | null>(null)
   const [passkeyName, setPasskeyName] = useState('')
+  // v3.65：MFA 用户绑定通行密钥需要 step-up 票据（防口令被泄者固化绕过
+  // TOTP 的登录方式）。首次 403 后展开动态码输入。
+  const [waStepUpCode, setWaStepUpCode] = useState('')
+  const [waNeedStepUp, setWaNeedStepUp] = useState(false)
 
   const loadPasskeys = useCallback(async () => {
     const out = await listPasskeys().catch(() => null)
@@ -299,12 +303,27 @@ export default function Account() {
     const name = (passkeyName || '').trim() || '通行密钥'
     setBusy('wa-bind')
     try {
-      const cred = await registerPasskey(name)
+      const headers: Record<string, string> = {}
+      if (waNeedStepUp && waStepUpCode.trim()) {
+        // v3.65：MFA 用户先验一次动态码拿 step-up 票据，再发起浏览器绑定。
+        const su = await post<{ ticket: string }>('/api/v1/auth/mfa/step-up',
+          { code: waStepUpCode.trim() })
+        headers['X-MFA-StepUp'] = su.ticket
+        setWaStepUpCode('')
+      }
+      const cred = await registerPasskey(name, Object.keys(headers).length ? headers : undefined)
       setPasskeyName('')
+      setWaNeedStepUp(false)
       toast('通行密钥已绑定', `「${cred.name}」已生效，下次登录可直接使用（免输口令）`, 'ok')
       await loadPasskeys()
     } catch (e) {
-      toast('绑定失败', (e as Error).message || '浏览器拒绝了通行密钥请求', 'error')
+      const err = e as Error & { data?: { mfa_stepup_required?: boolean } }
+      if (err.data?.mfa_stepup_required) {
+        setWaNeedStepUp(true)
+        toast('需要动态码', '该账号已启用两步验证：绑定通行密钥前请先输入验证器动态码', 'error')
+      } else {
+        toast('绑定失败', err.message || '浏览器拒绝了通行密钥请求', 'error')
+      }
     } finally { setBusy('') }
   }
 
@@ -908,12 +927,21 @@ export default function Account() {
               </table></div>
             )}
             {passkeySupported() ? (
-              <div className="row mt-16">
-                <input value={passkeyName} onChange={(e) => setPasskeyName(e.target.value)}
-                  placeholder="给这把密钥起个名字（如「iPhone 主力机」）" style={{ flex: 1 }} />
-                <button className="btn btn-primary" disabled={busy === 'wa-bind'} onClick={bindPasskey}>
-                  {busy === 'wa-bind' ? '请在设备上完成验证…' : '绑定新通行密钥'}
-                </button>
+              <div className="mt-16">
+                {waNeedStepUp && (
+                  <div className="field">
+                    <label>验证器动态码（两步验证账号绑定前需先验一次）</label>
+                    <input value={waStepUpCode} onChange={(e) => setWaStepUpCode(e.target.value)}
+                      placeholder="6 位动态码" inputMode="numeric" autoComplete="one-time-code" />
+                  </div>
+                )}
+                <div className="row">
+                  <input value={passkeyName} onChange={(e) => setPasskeyName(e.target.value)}
+                    placeholder="给这把密钥起个名字（如「iPhone 主力机」）" style={{ flex: 1 }} />
+                  <button className="btn btn-primary" disabled={busy === 'wa-bind'} onClick={bindPasskey}>
+                    {busy === 'wa-bind' ? '请在设备上完成验证…' : '绑定新通行密钥'}
+                  </button>
+                </div>
               </div>
             ) : (
               <div className="tiny dim mt-8">当前浏览器不支持通行密钥（WebAuthn），可改用 Chrome / Edge / Safari 等现代浏览器。</div>

@@ -269,12 +269,32 @@ func (s *Service) confirmPasswordReset(w http.ResponseWriter, r *http.Request) {
 	// 重置成功即清零登录守卫：这是「被恶意锁定的合法用户」的正规恢复通道。
 	s.loginCleared(phone)
 
+	// v3.65：重置通道无法区分本人与攻击者（都只凭短信验证码 + 口令是新设的），
+	// 安全默认是**清除全部通行密钥**——「换锁时全部锁芯一起换」。场景：
+	// 攻击者曾借照抄 UA（v3.64 诚实边界承认的残余风险）绑定过自己的 passkey，
+	// 口令重置后 passkey 本体不受 TokenVer 影响，不清场等于给攻击者留了一把
+	// 免验证的万能钥匙。MFA 保留：动态码绑定在本人手机上，重置通道本身要求
+	// 本人手机收码——MFA 在场反而是本人的护城河。
+	wiped := 0
+	for _, c := range s.waCreds.Find(func(v shared.WebAuthnCred) bool { return v.UserID == target.ID }) {
+		if s.waCreds.Delete(c.ID) {
+			wiped++
+		}
+	}
+	if wiped > 0 {
+		log.Printf("[user] password reset wiped %d passkey(s) for %s", wiped, target.ID)
+	}
+
 	_ = shared.Post(r.Context(), "risk", "/internal/audit", map[string]any{
-		"actor": target.ID, "action": "auth.password.reset", "target": target.ID, "payload": "sms-code",
+		"actor": target.ID, "action": "auth.password.reset", "target": target.ID,
+		"payload": fmt.Sprintf("sms-code wiped_passkeys=%d", wiped),
 	}, nil)
 	if err := shared.Post(r.Context(), "notify", "/internal/notifications", map[string]any{
 		"user_id": target.ID, "title": "密码已重置",
-		"body": "您的登录密码已通过短信验证码重置，所有失败锁定已解除；若非本人操作，请立即联系平台。",
+		"body": "您的登录密码已通过短信验证码重置，所有失败锁定已解除" +
+			map[bool]string{true: fmt.Sprintf("；同时已移除全部 %d 把通行密钥（passkey），重新登录后可在账户中心重新绑定", wiped),
+				false: ""}[wiped > 0] +
+			"；若非本人操作，请立即联系平台。",
 	}, nil); err != nil {
 		log.Printf("[user] password-reset notification failed: %v", err)
 	}
