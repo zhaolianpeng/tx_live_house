@@ -321,6 +321,28 @@ func (s *Service) webauthnLoginFinish(w http.ResponseWriter, r *http.Request) {
 		shared.Fail(w, r, http.StatusForbidden, "账号已被封禁，如有疑问请联系客服申诉")
 		return
 	}
+	// v3.66 注销生命周期同口径：冷静期拦截此前只在口令登录路径（service.go），
+	// passkey finish 是免口令直达路径——closing 账号凭 passkey 可绕过冷静期
+	// 正常登录拿到 token，注销期间「token 全吊销、登录被拒」的闸门被打穿。
+	// 与口令登录完全同构：冷静期内 403 + account_closing 标记（可撤销的告知），
+	// 冷静期已过当场执行惰性 purge（匿名化 + 清场 passkey）后如实告知。
+	if target.Status == "closing" {
+		if s.purgeIfExpired(r.Context(), *target) {
+			shared.Fail(w, r, http.StatusUnauthorized, "该账号已完成注销并匿名化处理")
+			return
+		}
+		ends := ""
+		if at, err := time.Parse(time.RFC3339, target.ClosingAt); err == nil {
+			ends = at.Add(time.Duration(CloseCooldownHours()) * time.Hour).Format(time.RFC3339)
+		}
+		shared.WriteJSON(w, http.StatusForbidden, shared.Envelope{
+			Code:      http.StatusForbidden,
+			Message:   "该账号处于注销冷静期，可凭手机号、口令与短信验证码撤销注销（POST /api/v1/auth/account-close/cancel）",
+			Data:      map[string]any{"account_closing": true, "cooldown_ends_at": ends},
+			RequestID: shared.RequestID(r),
+		})
+		return
+	}
 	if target.Status == "frozen" {
 		shared.WriteJSON(w, http.StatusForbidden, shared.Envelope{
 			Code:    http.StatusForbidden,

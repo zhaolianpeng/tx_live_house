@@ -3,6 +3,7 @@ package user
 import (
 	"context"
 	"crypto/subtle"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
@@ -279,11 +280,21 @@ func (s *Service) purgeIfExpired(ctx context.Context, u shared.User) bool {
 	if err != nil || !ok {
 		return false
 	}
+	// v3.66 匿名化同步清场全部通行密钥：凭证 ID、公钥与用户自定义名称都是
+	// 可关联材料——closed 账号不应再留任何持证记录（与 MFA 密钥/恢复码清空
+	// 同一口径）。此前只清 MFA，WebAuthnCred 表被漏掉，注销后的凭证行带着
+	// 用户起的名字（可能是个人信息）无限期留存。
+	wiped := 0
+	for _, c := range s.waCreds.Find(func(v shared.WebAuthnCred) bool { return v.UserID == updated.ID }) {
+		if s.waCreds.Delete(c.ID) {
+			wiped++
+		}
+	}
 	pushTokenVersion(ctx, updated.ID, updated.TokenVer)
 	_ = shared.Post(ctx, "risk", "/internal/audit", map[string]any{
 		"actor": "user-svc", "action": "account.purged", "target": updated.ID,
-		"payload": "anonymized after cooldown",
+		"payload": fmt.Sprintf("anonymized after cooldown wiped_passkeys=%d", wiped),
 	}, nil)
-	log.Printf("[user] account anonymized id=%s (cooldown expired)", updated.ID)
+	log.Printf("[user] account anonymized id=%s (cooldown expired, wiped %d passkey(s))", updated.ID, wiped)
 	return true
 }

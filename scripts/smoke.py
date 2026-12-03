@@ -5114,6 +5114,147 @@ def main():
     check("v3.65 持票据绑定 begin 放行", code == 200
           and bool((d.get("data") or {}).get("challenge_id")), f"code={code}")
 
+    # ---------------- v3.66 注销生命周期 × passkey（冷静期拦截 + 匿名化清场） ----------------
+    print("\n  -- v3.66 注销生命周期 × passkey --")
+
+    # 真实 ECDSA 签名（P-256，私钥 d=1——冒烟注册公钥固定为生成元 G）。
+    # v3.59/65 段的错误路径用乱签名即可；本段要触达「冷静期 403」分支，
+    # 状态检查刻意排在签名验证之后（防免凭证的状态探针），所以必须真签名。
+    N66 = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+    P66 = 2**256 - 2**224 + 2**192 + 2**96 - 1
+    A66 = (P66 - 3) % P66
+
+    def c66_add(p1, p2):
+        if p1 is None:
+            return p2
+        if p2 is None:
+            return p1
+        x1, y1 = p1
+        x2, y2 = p2
+        if x1 == x2 and (y1 + y2) % P66 == 0:
+            return None
+        if p1 == p2:
+            lam = (3 * x1 * x1 + A66) * pow(2 * y1, -1, P66) % P66
+        else:
+            lam = (y2 - y1) * pow(x2 - x1, -1, P66) % P66
+        x3 = (lam * lam - x1 - x2) % P66
+        return (x3, (lam * (x1 - x3) - y1) % P66)
+
+    def c66_mul(k, p):
+        r = None
+        while k:
+            if k & 1:
+                r = c66_add(r, p)
+            p = c66_add(p, p)
+            k >>= 1
+        return r
+
+    def c66_sign(ad, cd_bytes):
+        z = int.from_bytes(hashlib.sha256(ad + hashlib.sha256(cd_bytes).digest()).digest(), "big") % N66
+        k = 0xC0FFEE66
+        rx, ry = c66_mul(k, (int.from_bytes(G59X, "big"), int.from_bytes(G59Y, "big")))
+        r = rx % N66
+        s = pow(k, -1, N66) * (z + r) % N66  # d=1：s = k^-1 (z + r)
+        def enc(v):
+            b = v.to_bytes((v.bit_length() + 7) // 8, "big")
+            if b and b[0] >= 0x80:
+                b = b"\x00" + b
+            return b
+        rb, sb = enc(r), enc(s)
+        der = b"\x30" + bytes([len(rb) + len(sb) + 4]) \
+            + b"\x02" + bytes([len(rb)]) + rb + b"\x02" + bytes([len(sb)]) + sb
+        return c59_b64(der)
+
+    def c66_assertion_body(phone, challenge, cd_bytes, count):
+        ad = hashlib.sha256(b"localhost").digest() + bytes([0x01]) + struct.pack(">I", count)
+        return {
+            "phone": phone, "challenge_id": ch66.get("challenge_id"),
+            "credential_id": c59_b64(cred66),
+            "client_data_json": c59_b64(cd_bytes),
+            "authenticator_data": c59_b64(ad), "signature": c66_sign(ad, cd_bytes),
+        }
+
+    cc_phone = "13960000003"
+    call("POST", "/api/v1/auth/register",
+         {"phone": cc_phone, "password": "CloseWa@42Qm", "nickname": "注销passkey"})
+    code, d = call("POST", "/api/v1/auth/login", {"phone": cc_phone, "password": "CloseWa@42Qm"})
+    cc_token = d.get("data", {}).get("token", "")
+    code, d = call("POST", "/api/v1/auth/webauthn/register/begin", token=cc_token)
+    ch66 = d.get("data") or {}
+    att66, cred66 = c59_attestation()
+    code, d = call("POST", "/api/v1/auth/webauthn/register/finish", {
+        "challenge_id": ch66.get("challenge_id"), "credential_id": c59_b64(cred66),
+        "client_data_json": c59_client_data("webauthn.create", ch66.get("challenge")),
+        "attestation_object": c59_b64(att66), "name": "注销测试钥匙",
+    }, token=cc_token)
+    check("v3.66 前置：passkey 绑定成功", code == 201, f"code={code} msg={d.get('message')}")
+
+    # 真签名登录先自证可用：200（证明签名构造正确，后续 403 才有意义）。
+    code, d = call("POST", "/api/v1/auth/webauthn/login/begin", {"phone": cc_phone})
+    ch66 = d.get("data") or {}
+    cd66 = json.dumps({"type": "webauthn.get", "challenge": ch66.get("challenge"),
+                       "origin": "http://localhost:5173"}).encode()
+    code, d = call("POST", "/api/v1/auth/webauthn/login/finish",
+                   c66_assertion_body(cc_phone, ch66.get("challenge"), cd66, 1))
+    check("v3.66 真实签名 passkey 登录成功（签名链路自证）", code == 200
+          and bool((d.get("data") or {}).get("token")), f"code={code} msg={d.get('message')}")
+
+    # 申请注销：冷静期开始，token 全吊销。
+    code, d = call("POST", "/api/v1/account/close", {"confirm_phone": cc_phone}, token=cc_token)
+    check("v3.66 前置：注销申请受理（closing）", code == 200
+          and d.get("data", {}).get("status") == "closing", f"code={code}")
+
+    # 冷静期内 passkey begin：防探测口径——质询照发但凭证列表为空。
+    code, d = call("POST", "/api/v1/auth/webauthn/login/begin", {"phone": cc_phone})
+    ch66 = d.get("data") or {}
+    check("v3.66 冷静期内 begin 不列 allow_credentials（防探测）",
+          code == 200 and not ch66.get("allow_credentials"),
+          f"allow={ch66.get('allow_credentials')}")
+
+    # 乱签名 finish：401 且不携带 account_closing——签名先于状态检查，
+    # 无凭证者拿不到「账号在冷静期」这个状态信息。
+    code, d = call("POST", "/api/v1/auth/webauthn/login/finish", {
+        "phone": cc_phone, "challenge_id": ch66.get("challenge_id"),
+        "credential_id": c59_b64(cred66),
+        "client_data_json": c59_client_data("webauthn.get", ch66.get("challenge")),
+        "authenticator_data": c59_b64(hashlib.sha256(b"localhost").digest() + bytes([0x01])
+                                      + struct.pack(">I", 1)),
+        "signature": c59_b64(b"\xa2" * 70),
+    })
+    check("v3.66 乱签名 401 且不泄露冷静期状态", code == 401
+          and d.get("data", {}).get("account_closing") is None, f"code={code}")
+
+    # 真签名 finish：403 + account_closing 标记——冷静期拦截对免口令直达路径
+    # 同样生效（v3.50 的闸门此前只在口令登录路径，passkey 可绕过）。
+    code, d = call("POST", "/api/v1/auth/webauthn/login/begin", {"phone": cc_phone})
+    ch66 = d.get("data") or {}
+    cd66 = json.dumps({"type": "webauthn.get", "challenge": ch66.get("challenge"),
+                       "origin": "http://localhost:5173"}).encode()
+    code, d = call("POST", "/api/v1/auth/webauthn/login/finish",
+                   c66_assertion_body(cc_phone, ch66.get("challenge"), cd66, 2))
+    check("v3.66 冷静期内真签名 passkey 登录被拒（403 + account_closing）", code == 403
+          and d.get("data", {}).get("account_closing") is True,
+          f"code={code} msg={d.get('message')}")
+
+    # 三因子撤销注销 → passkey 登录恢复（真实 authenticator 计数器单调递增）。
+    code, d = call("POST", "/api/v1/auth/account-close/code",
+                   {"phone": cc_phone, "password": "CloseWa@42Qm"})
+    cc_sms = last_sms_code(cc_phone, scene="account_close")
+    code, d = call("POST", "/api/v1/auth/account-close/cancel",
+                   {"phone": cc_phone, "password": "CloseWa@42Qm", "code": cc_sms})
+    check("v3.66 三因子撤销注销恢复 active", code == 200, f"code={code}")
+    code, d = call("POST", "/api/v1/auth/webauthn/login/begin", {"phone": cc_phone})
+    ch66 = d.get("data") or {}
+    check("v3.66 撤销后 begin 恢复凭证列表", code == 200
+          and len(ch66.get("allow_credentials") or []) == 1,
+          f"allow={ch66.get('allow_credentials')}")
+    cd66 = json.dumps({"type": "webauthn.get", "challenge": ch66.get("challenge"),
+                       "origin": "http://localhost:5173"}).encode()
+    code, d = call("POST", "/api/v1/auth/webauthn/login/finish",
+                   c66_assertion_body(cc_phone, ch66.get("challenge"), cd66, 3))
+    check("v3.66 撤销后真签名 passkey 登录恢复（计数器单调递增）", code == 200
+          and bool((d.get("data") or {}).get("token")), f"code={code} msg={d.get('message')}")
+
     # ---------------- v3.42 幂等键归档 ----------------
     print("\n  -- v3.42 幂等键归档 --")
 
