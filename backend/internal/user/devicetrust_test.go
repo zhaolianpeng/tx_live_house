@@ -198,8 +198,10 @@ func TestDeviceCooldownMFAExemptFromExport(t *testing.T) {
 	}
 	ticket, _ := d["data"].(map[string]any)["ticket"].(string)
 	code, d, _ = callWith(t, srv, http.MethodPost, "/api/v1/auth/mfa/verify", "", "",
-		// enable 已消耗 now 窗口的码，verify 用下一个时间窗的码（防重放）。
-		map[string]any{"ticket": ticket, "code": indepTOTP(t, secret, time.Now().Add(31*time.Second))}, "")
+		// enable 已消耗当前时间步的码，verify 用下一个时间步的码（防重放）。
+		// 必须按时间步取窗口起点，不能用 now+31s：运行时刻若落在窗口最后
+		// 一秒，+31s 会跨两个时间步，超出服务端 ±1 的容忍而偶发 401。
+		map[string]any{"ticket": ticket, "code": indepTOTP(t, secret, nextTOTPStep())}, "")
 	if code != http.StatusOK {
 		t.Fatalf("两步登录第二步应 200，实际 %d", code)
 	}

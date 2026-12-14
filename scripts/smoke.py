@@ -5104,9 +5104,11 @@ def main():
     code, d = call("POST", "/api/v1/auth/webauthn/register/begin", token=mf65_token)
     check("v3.65 MFA 用户无票据绑 passkey 被拒（mfa_stepup_required）", code == 403
           and d.get("data", {}).get("mfa_stepup_required") is True, f"code={code} msg={d.get('message')}")
-    # enable 已消耗当前窗口的码，step-up 用下一个窗口的码（防重放）。
+    # enable 已消耗当前时间步的码，step-up 用下一个时间步的码（防重放）。
+    # 按时间步取窗口起点，不能用 now+31s：运行时刻落在窗口最后一秒时
+    # +31s 会跨两个时间步，超出服务端 ±1 容忍而偶发失败。
     code, d = call("POST", "/api/v1/auth/mfa/step-up",
-                   {"code": totp_code(mfa_secret65, time.time() + 31)}, token=mf65_token)
+                   {"code": totp_code(mfa_secret65, time.time() // 30 * 30 + 30)}, token=mf65_token)
     su65 = (d.get("data") or {}).get("ticket", "")
     check("v3.65 step-up 票据签发", code == 200 and bool(su65), f"code={code}")
     code, d = call("POST", "/api/v1/auth/webauthn/register/begin",
@@ -5373,6 +5375,89 @@ def main():
     proc.wait(timeout=5)
     rv_logf.close()
     shutil.rmtree(rv_dir, ignore_errors=True)
+
+    # ---------------- v3.68 进程内登记表：质询表过期清扫 + 硬上限背压 ----------------
+    print("\n  -- v3.68 质询表背压 --")
+
+    # 登录质询匿名可达，此前每次 begin 留一条、未完成 finish 的永久滞留。
+    # 冒烟用上限=3 的独立实例验证背压行为（过期清扫需要 5 分钟 TTL，由 Go
+    # 单测回拨时间钉住）：占满 → 注册/登录两条路径一致 503（不区分账号，
+    # 不构成探测面）→ 质询被取出腾出名额 → 恢复。
+    bp_dir = tempfile.mkdtemp(prefix="smoke_bp_")
+    bp_env = {k: v for k, v in os.environ.items()}
+    bp_env.update({
+        "PORT": "19904", "SNAPSHOT_DIR": bp_dir, "SNAPSHOT_HMAC_KEY": "smoke-bp-key",
+        "WEBAUTHN_CHALLENGE_CAP": "3", "WEBAUTHN_CHALLENGE_SWEEP_SECONDS": "1",
+        "SERVICE_NOTIFY_URL": "http://127.0.0.1:19996",
+        "SERVICE_RISK_URL": "http://127.0.0.1:19996",
+        "INTERNAL_TOKEN": INTERNAL_TOKEN,
+    })
+    proc = subprocess.Popen([user_bin], env=bp_env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    up68 = False
+    for _ in range(50):
+        time.sleep(0.1)
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:19904/healthz", timeout=1) as resp:
+                up68 = resp.status == 200
+                if up68:
+                    break
+        except Exception:
+            continue
+    check("v3.68 背压临时实例启动", up68)
+
+    def bp_raw(method, path, body=None, uid=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request("http://127.0.0.1:19904" + path, data=data, method=method)
+        req.add_header("Content-Type", "application/json")
+        if uid:
+            req.add_header("X-Gateway", "1")
+            req.add_header("X-User-ID", uid)
+            req.add_header("X-User-Role", "user")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode() or "{}")
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read().decode() or "{}")
+            except Exception:
+                return e.code, {}
+
+    # 三次匿名 begin 占满上限=3 的名额。
+    bp_codes = []
+    bp_last = ""
+    for _ in range(3):
+        code, d = bp_raw("POST", "/api/v1/auth/webauthn/login/begin", {"phone": "19900000068"})
+        bp_codes.append(code)
+        bp_last = (d.get("data") or {}).get("challenge_id", "")
+    check("v3.68 上限内匿名 begin 全部 200", bp_codes == [200, 200, 200], f"codes={bp_codes}")
+    # 第四次：任意账号同口径 503（洪水背压不区分账号，不构成探测面）。
+    code, d = bp_raw("POST", "/api/v1/auth/webauthn/login/begin", {"phone": "19900000069"})
+    check("v3.68 表满时登录 begin 503（任意账号同口径）", code == 503, f"code={code}")
+    # 注册路径同样被背压：先在独立实例上注册登录拿登录态。
+    code, d = bp_raw("POST", "/api/v1/auth/register",
+                     {"phone": "13980000001", "password": "Backpressure@42Qm", "nickname": "背压"})
+    bp_uid = ((d.get("data") or {}).get("user") or {}).get("id", "")
+    check("v3.68 前置：背压实例注册成功", code in (201, 409), f"code={code}")
+    if not bp_uid:
+        code, d = bp_raw("POST", "/api/v1/auth/login",
+                         {"phone": "13980000001", "password": "Backpressure@42Qm"})
+        bp_uid = ((d.get("data") or {}).get("user") or {}).get("id", "")
+    code, d = bp_raw("POST", "/api/v1/auth/webauthn/register/begin", {}, uid=bp_uid)
+    check("v3.68 表满时注册 begin 同样 503（两条路径同口径）", code == 503, f"code={code}")
+
+    # 取出一条质询（finish 无论成败都会取出即作废）→ 腾出名额，begin 恢复。
+    code, d = bp_raw("POST", "/api/v1/auth/webauthn/login/finish", {
+        "phone": "19900000068", "challenge_id": bp_last, "credential_id": "",
+        "client_data_json": "", "authenticator_data": "", "signature": "",
+    })
+    check("v3.68 前置：无凭证 finish 401（质询取出即作废）", code == 401, f"code={code}")
+    code, d = bp_raw("POST", "/api/v1/auth/webauthn/login/begin", {"phone": "19900000069"})
+    check("v3.68 质询取出后 begin 恢复 200", code == 200, f"code={code}")
+
+    proc.terminate()
+    proc.wait(timeout=5)
+    shutil.rmtree(bp_dir, ignore_errors=True)
 
     # ---------------- v3.42 幂等键归档 ----------------
     print("\n  -- v3.42 幂等键归档 --")

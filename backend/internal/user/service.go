@@ -31,6 +31,8 @@ type Service struct {
 	waCreds      shared.Storer[shared.WebAuthnCred]
 	waMu         sync.Mutex
 	waChallenges map[string]waChallenge
+	// v3.68 质询表上次清扫时刻（惰性清扫节流，见 webauthn.go putChallenge）。
+	waSweptAt time.Time
 	// v3.60 应急冻结：24h 窗口内的冻结次数记录（防滥用，见 emergency.go）。
 	freezeMu  sync.Mutex
 	freezeLog map[string][]time.Time

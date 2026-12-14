@@ -64,7 +64,13 @@ func (s *Service) freezeTooFrequent(phone string, now time.Time) bool {
 			n++
 		}
 	}
-	s.freezeLog[phone] = times
+	// v3.68：窗口内的记录全部过期即回收 key——此前 key 永不删除，冻结过
+	// 的每个手机号永久占一行（量小但同样是只增不减的登记表）。
+	if len(times) == 0 {
+		delete(s.freezeLog, phone)
+	} else {
+		s.freezeLog[phone] = times
+	}
 	return n >= emergencyFreezeLimit
 }
 

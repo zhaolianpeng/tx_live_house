@@ -13,6 +13,8 @@ import (
 	"log"
 	"math/big"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -85,13 +87,64 @@ func b64urlDecode(s string) ([]byte, error) {
 }
 
 // putChallenge / takeChallenge：challenge 一次性——取出即作废（重放无效）。
+//
+// v3.68 过期清扫 + 硬上限背压。此前质询表只删「被取出的」条目：登录质询
+// 匿名可达，任何人每次调 begin 都会留下一条，没走完 finish 的（放弃登录、
+// 打开绑定页后关闭、脚本刷接口）永久滞留——进程内存随调用次数单调增长，
+// 没有上限。登录质询 5 分钟后本就作废，留着只是垃圾。
+//
+//   - **惰性清扫**：挂在 putChallenge 上（与 v3.50 purge、v3.53 保留期同一
+//     设计立场——不引入后台任务与新的失效模式），按间隔节流，平时不付
+//     扫描成本；
+//   - **硬上限**：清扫后表仍满（间隔内的活跃质询超过上限 = 洪水）则拒绝
+//     新质询并回 503——对所有调用者一致，不区分账号，不构成探测面。
+//
+// 配置：WEBAUTHN_CHALLENGE_CAP（默认 4096）、WEBAUTHN_CHALLENGE_SWEEP_SECONDS
+// （默认 60，下限 1——0 等于每次请求全表扫描，误配也会被夹住）。
 func (s *Service) putChallenge(kind, uid string, ch []byte) string {
 	id := shared.NewID("wach")
+	now := time.Now()
+	cap, interval := waChallengeCap(), waSweepInterval()
 	s.waMu.Lock()
+	if now.Sub(s.waSweptAt) >= interval || len(s.waChallenges) >= cap {
+		for k, c := range s.waChallenges {
+			if now.After(c.Expires) {
+				delete(s.waChallenges, k)
+			}
+		}
+		s.waSweptAt = now
+	}
+	if len(s.waChallenges) >= cap {
+		s.waMu.Unlock()
+		return "" // 背压：调用方回 503
+	}
 	s.waChallenges[id] = waChallenge{Challenge: ch, Kind: kind, UserID: uid,
-		Expires: time.Now().Add(5 * time.Minute)}
+		Expires: now.Add(5 * time.Minute)}
 	s.waMu.Unlock()
 	return id
+}
+
+// waChallengeCap 是质询表硬上限（默认 4096；误配回退默认）。
+func waChallengeCap() int {
+	n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("WEBAUTHN_CHALLENGE_CAP")))
+	if err != nil || n <= 0 {
+		return 4096
+	}
+	return n
+}
+
+// waSweepInterval 是惰性清扫的最小间隔（默认 60 秒，下限 1 秒）。
+func waSweepInterval() time.Duration {
+	n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("WEBAUTHN_CHALLENGE_SWEEP_SECONDS")))
+	if err != nil || n < 1 {
+		return time.Minute
+	}
+	return time.Duration(n) * time.Second
+}
+
+// failChallengeBackpressure 是质询表满时的统一响应（注册与登录两条路径同口径）。
+func failChallengeBackpressure(w http.ResponseWriter, r *http.Request) {
+	shared.Fail(w, r, http.StatusServiceUnavailable, "登录请求过于集中，请稍后重试")
 }
 
 func (s *Service) takeChallenge(id string) (waChallenge, bool) {
@@ -141,6 +194,10 @@ func (s *Service) webauthnRegisterBegin(w http.ResponseWriter, r *http.Request) 
 	}
 	ch := randomBytes(32)
 	id := s.putChallenge("register", uid, ch)
+	if id == "" {
+		failChallengeBackpressure(w, r)
+		return
+	}
 	shared.OK(w, r, map[string]any{
 		"challenge_id": id,
 		"challenge":    b64url(ch),
@@ -245,6 +302,10 @@ func (s *Service) webauthnLoginBegin(w http.ResponseWriter, r *http.Request) {
 		uid = u.ID
 	}
 	id := s.putChallenge("login", uid, ch)
+	if id == "" {
+		failChallengeBackpressure(w, r)
+		return
+	}
 	shared.OK(w, r, map[string]any{
 		"challenge_id": id, "challenge": b64url(ch),
 		"rp_id": webauthnRPID(), "origin": webauthnOrigin(),
