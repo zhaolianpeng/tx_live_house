@@ -5474,6 +5474,54 @@ def main():
     check("v3.42 归档说明不保留响应体", "剥离响应体" in (isd42.get("archived_note") or ""),
           str(isd42.get("archived_note"))[:120])
 
+    # ---------------- v3.70 越权收口与口令试探通道 ----------------
+    print("\n  -- v3.70 越权收口与口令试探通道 --")
+
+    # ① 强制断流的公网路由已删除：普通用户对自己真实存在的会话也拿不到 200。
+    code, d = call("GET", "/api/v1/sessions", token=demo_token)
+    v370_sid = ((d.get("data") or {}).get("items") or [{}])[0].get("id", "ses_none")
+    code, _ = call("POST", f"/api/v1/sessions/{v370_sid}/terminate", {"reason": "越权试探"}, token=demo_token)
+    check("v3.70 普通用户不可经公网路由强制断流（路由已删除 404）", code == 404, f"code={code}")
+
+    # ② 安全扫描回调的公网别名已删除（它会断流、退款并记违规）。
+    code, _ = call("POST", "/api/v1/safety/scan-callback",
+                   {"session_id": v370_sid, "category": "涉黄低俗", "severity": "high"}, token=demo_token)
+    check("v3.70 普通用户不可伪造安全扫描回调（路由已删除 404）", code == 404, f"code={code}")
+
+    # ③ 风控审计/事件/黑名单读口仅管理员可用。
+    v370_read_codes = []
+    for p in ("/api/v1/risk/audit-log", "/api/v1/risk/events", "/api/v1/risk/blacklist", "/api/v1/risk/rules"):
+        c, _ = call("GET", p, token=demo_token)
+        v370_read_codes.append(c)
+    check("v3.70 普通用户读取风控审计/事件/黑名单/规则一律 403",
+          v370_read_codes == [403] * 4, f"codes={v370_read_codes}")
+    c, _ = call("GET", "/api/v1/risk/blacklist")
+    check("v3.70 匿名读取风控黑名单被网关拦截（401 未登录）", c == 401, f"code={c}")
+    c, _ = call("GET", "/api/v1/risk/events", token=admin_token)
+    check("v3.70 管理员读取风控事件不受影响", c == 200, f"code={c}")
+
+    # ④ 应急冻结的口令错误计入登录守卫：第 5 次 429，锁定期内口令正确也 429。
+    v370_phone = "13920000071"
+    call("POST", "/api/v1/auth/register",
+         {"phone": v370_phone, "password": "Guard@42Qm", "nickname": "冻结守卫"})
+    v370_codes = []
+    for _ in range(5):
+        c, _ = call("POST", "/api/v1/auth/emergency/freeze", {"phone": v370_phone, "password": "Wrong@42Qm"})
+        v370_codes.append(c)
+    check("v3.70 应急冻结连续错口令触发锁定（4 次内 401，第 5 次 429）",
+          v370_codes[:4] == [401] * 4 and v370_codes[4] == 429, f"codes={v370_codes}")
+    c, _ = call("POST", "/api/v1/auth/emergency/freeze", {"phone": v370_phone, "password": "Guard@42Qm"})
+    check("v3.70 锁定期间应急冻结口令正确也被拒（429）", c == 429, f"code={c}")
+
+    # ⑤ 锁定解锁申领的口令错误按手机号限次，且限次先于口令校验。
+    v370_unlock = []
+    for _ in range(6):
+        c, _ = call("POST", "/api/v1/auth/guard/unlock/request",
+                    {"phone": "13920000072", "password": "Wrong@42Qm"})
+        v370_unlock.append(c)
+    check("v3.70 解锁申领连续错口令达阈值后 429",
+          v370_unlock[:5] == [401] * 5 and v370_unlock[5] == 429, f"codes={v370_unlock}")
+
     # ---------------- v2.6 收口：v2.2 动作之后审计链仍完整 ----------------
     code, chain_tail = call("GET", "/api/v1/risk/audit-verify", token=admin_token)
     check("全链路收口后审计哈希链仍完整", code == 200

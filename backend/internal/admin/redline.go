@@ -89,7 +89,7 @@ func (s *Service) redline(w http.ResponseWriter, r *http.Request) {
 		{
 			Item: "\"检测但不完全封禁\"", Handling: "反转",
 			Replacement: "全量抽检 + 命中即强制断流 + 风险升级 + 人审复核；管理端可强制关播并同步断流退款",
-			Endpoints:   []string{"POST /api/v1/sessions/{id}/terminate", "POST /api/v1/admin/broadcasts/{id}/force-close"},
+			Endpoints:   []string{"POST /api/v1/admin/terminate（内部转发 /internal/sessions/{id}/terminate）", "POST /api/v1/admin/broadcasts/{id}/force-close"},
 			Controls:    []string{"控制点 5、18（机审+人审双通道，命中即断流）"},
 			Verified:    "抽检任务在接麦时强制注册（full_scan），不允许关闭",
 		},

@@ -117,6 +117,9 @@ export default function Instant() {
         body.method_id = methodId
       }
       const d = await post<any>('/api/v1/instant/requests', body, { 'Idempotency-Key': k.key })
+      // 成功后复位幂等键：否则同参数再次发起会复用上一次的键，服务端按幂等
+      // 规则直接回放旧请求，新的匹配永远不会发出。失败时保留，重试才不会重复下单。
+      setIdem({ sig: '', key: '' })
       toast('已开始匹配', '匹配成功前不会扣费')
       setCurrent(d.request)
       load()

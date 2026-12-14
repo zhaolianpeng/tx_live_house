@@ -133,7 +133,24 @@ func (s *Service) writeAudit(actor, action, target, payload string) shared.Audit
 	return entry
 }
 
+// requireAdminView 是 risk 包全部管理端读写口的统一闸门：管理员 token，或
+// 带内部令牌的服务间调用（admin-svc 聚合看板走后者）。
+//
+// v3.70 的缺口：审计日志、风险事件、黑名单三个读口此前没有任何身份判断，
+// 而网关对 /api/v1/risk/* 的读请求不设角色规则——任意登录用户都能拉到全量
+// 审计链。同包的内部人视图与 shadow 聚合早就做了校验，这里补齐并收成一个函数。
+func requireAdminView(w http.ResponseWriter, r *http.Request) bool {
+	if _, role, _ := shared.Identity(r); role != "admin" && !shared.IsInternal(r) {
+		shared.Fail(w, r, http.StatusForbidden, "需要管理员权限")
+		return false
+	}
+	return true
+}
+
 func (s *Service) listAudit(w http.ResponseWriter, r *http.Request) {
+	if !requireAdminView(w, r) {
+		return
+	}
 	items := s.audits.List()
 	shared.OK(w, r, map[string]any{"items": items, "total": len(items)})
 }
@@ -168,24 +185,31 @@ func (s *Service) verifyAudit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) listRules(w http.ResponseWriter, r *http.Request) {
+	if !requireAdminView(w, r) {
+		return
+	}
 	items := s.rules.List()
 	shared.OK(w, r, map[string]any{"items": items, "total": len(items)})
 }
 
 func (s *Service) listEvents(w http.ResponseWriter, r *http.Request) {
+	if !requireAdminView(w, r) {
+		return
+	}
 	items := s.events.List()
 	shared.OK(w, r, map[string]any{"items": items, "total": len(items)})
 }
 
 func (s *Service) listBlacklist(w http.ResponseWriter, r *http.Request) {
+	if !requireAdminView(w, r) {
+		return
+	}
 	items := s.blocked.List()
 	shared.OK(w, r, map[string]any{"items": items, "total": len(items)})
 }
 
 func (s *Service) addBlacklist(w http.ResponseWriter, r *http.Request) {
-	_, role, _ := shared.Identity(r)
-	if role != "admin" && !shared.IsInternal(r) {
-		shared.Fail(w, r, http.StatusForbidden, "需要管理员权限")
+	if !requireAdminView(w, r) {
 		return
 	}
 	var in struct {
@@ -198,7 +222,13 @@ func (s *Service) addBlacklist(w http.ResponseWriter, r *http.Request) {
 	}
 	e := BlacklistEntry{ID: shared.NewID("blk"), UserID: in.UserID, Reason: in.Reason, CreatedAt: shared.Now()}
 	s.blocked.Put(e)
-	s.writeAudit("system", "risk.blacklist.add", in.UserID, in.Reason)
+	// 审计要回答「谁拉黑的」：有登录身份记本人，服务间调用记调用方服务，
+	// 不再一律写死 "system"（那样审计链里查不到操作者）。
+	actor, _, _ := shared.Identity(r)
+	if actor == "" {
+		actor = "admin-svc"
+	}
+	s.writeAudit(actor, "risk.blacklist.add", in.UserID, in.Reason)
 	shared.Created(w, r, e)
 }
 
@@ -246,6 +276,12 @@ func (s *Service) evaluate(w http.ResponseWriter, r *http.Request) {
 		decision = "deny"
 	}
 
+	// v3.70：阈值取自规则表而不是写死——此前 s.rules 只用于展示，管理端改了
+	// 阈值或停用规则都不会影响判定；「单日累计消费上限」更是只在表里存在。
+	freqLimit, _ := s.ruleThreshold("rule_frequency", defFrequencyLimit)
+	singleLimit, singleOn := s.ruleThreshold("rule_single_amount", defSingleAmountFen)
+	dailyLimit, dailyOn := s.ruleThreshold("rule_daily_amount", defDailyAmountFen)
+
 	for _, b := range s.blocked.List() {
 		if b.UserID == in.UserID {
 			deny("账号处于黑名单："+b.Reason, 100)
@@ -267,7 +303,7 @@ func (s *Service) evaluate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	cutoff := time.Now().Add(-10 * time.Minute)
+	cutoff := time.Now().Add(-defFrequencyWindow)
 	recent := 0
 	for _, e := range s.events.List() {
 		if e.UserID == in.UserID && e.Scene == in.Scene {
@@ -276,16 +312,24 @@ func (s *Service) evaluate(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if recent >= 8 {
+	if recent >= freqLimit {
 		deny("短时间内发起次数过多", 50)
 	}
-	if in.AmountFen > 50000 {
+	if singleOn && in.AmountFen > singleLimit {
 		deny("单笔金额超过消费保护上限", 40)
+	}
+	if dailyOn && in.AmountFen > 0 {
+		// 单日累计 = 过去 24 小时内放行的金额 + 本次。按放行金额计（而非实际
+		// 支付）是偏保守的上界：预检通过但最终未支付的金额也会占用额度。
+		if spent := s.amountAllowedSince(in.UserID, time.Now().Add(-24*time.Hour)); spent+in.AmountFen > dailyLimit {
+			deny("单日累计消费超过消费保护上限", 40)
+		}
 	}
 
 	e := shared.RiskEvent{
 		ID: shared.NewID("rev"), UserID: in.UserID, Scene: in.Scene, Score: score,
 		Decision: decision, Reason: joinReasons(reasons), CreatedAt: shared.Now(),
+		AmountFen: in.AmountFen,
 	}
 	s.events.Put(e)
 	if decision == "deny" {
@@ -293,6 +337,45 @@ func (s *Service) evaluate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	shared.OK(w, r, map[string]any{"decision": decision, "score": score, "reasons": reasons, "event_id": e.ID})
+}
+
+// 判定内置默认值；规则表里对应规则被停用或缺失时回退到这里。
+const (
+	defFrequencyLimit  = 8      // 10 分钟内同场景发起次数
+	defSingleAmountFen = 50000  // 单笔上限（分）
+	defDailyAmountFen  = 200000 // 单日累计上限（分）
+	defFrequencyWindow = 10 * time.Minute
+)
+
+// ruleThreshold 读取规则表里某条规则的阈值；规则不存在或已停用时返回内置
+// 默认值，规则停用时第二个返回值为 false（对应判定不执行）。
+func (s *Service) ruleThreshold(id string, def int) (int, bool) {
+	for _, r := range s.rules.List() {
+		if r.ID == id {
+			if !r.Enabled {
+				return def, false
+			}
+			if r.Threshold > 0 {
+				return r.Threshold, true
+			}
+			return def, true
+		}
+	}
+	return def, true
+}
+
+// amountAllowedSince 汇总某用户自 since 起被放行的金额（分）。
+func (s *Service) amountAllowedSince(userID string, since time.Time) int {
+	total := 0
+	for _, e := range s.events.List() {
+		if e.UserID != userID || e.Decision != "allow" || e.AmountFen <= 0 {
+			continue
+		}
+		if t, err := time.Parse(time.RFC3339, e.CreatedAt); err == nil && t.After(since) {
+			total += e.AmountFen
+		}
+	}
+	return total
 }
 
 func joinReasons(rs []string) string {

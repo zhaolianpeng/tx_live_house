@@ -159,11 +159,9 @@ func (s *Service) loginFail(phone, ipMask string) (time.Duration, bool) {
 	if _, ok, _ := s.guard.attempts.Mutate(id, apply); !ok {
 		// 首次失败：先幂等创建一行空记录，再走同一条计算路径，
 		// 这样并发首错（两个请求同时 Create）也不会把计数丢掉。
-		if _, created := s.guard.attempts.Create(shared.LoginAttempt{
+		s.guard.attempts.Create(shared.LoginAttempt{
 			ID: id, PhoneMask: shared.MaskPhone(phone), UpdatedAt: now.Format(time.RFC3339),
-		}); !created {
-			// 别人刚建好，重新读一次再改。
-		}
+		})
 		_, _, _ = s.guard.attempts.Mutate(id, apply)
 	}
 	return s.loginLockedFor(phone), justLocked
@@ -190,12 +188,98 @@ func (s *Service) auditLoginLock(r *http.Request, phone, ipMask string, fails in
 	}, nil)
 }
 
+// rejectIfLocked 是每个校验口令的匿名入口共用的锁定期闸门：锁定期内即便口令
+// 正确也拒绝，否则「锁定」可以被一次正确口令绕过（应急冻结此前就漏了这一道，
+// 等于给被锁账号留了一条「换 个入口继续试口令」的通道）。这里仍跑一次等时
+// 占位，让「已锁定」的响应不比正常校验更快（否则又是一个枚举信号）。
+func (s *Service) rejectIfLocked(w http.ResponseWriter, r *http.Request, phone, password string) bool {
+	if wait := s.loginLockedFor(phone); wait > 0 {
+		shared.VerifyPassword(password, "", "")
+		lockResponse(w, r, wait)
+		return true
+	}
+	return false
+}
+
+// rescueThrottled 判断某手机号在自救通道上的口令错误是否已达阈值；达到时
+// 返回还需等待的时间。
+//
+// v3.70 的缺口：应急解冻申领与锁定解锁申领此前对口令错误不做任何计数——
+// 账号已处于冻结/锁定状态，登录守卫的计数对它没有约束力，而网关限速是按
+// IP 的（60 次/秒），于是这两个入口成了绕过 v3.4 锁定的口令试探通道：
+// 「回 401 还是回 sent=true」直接就是口令对错的答案。这里按手机号记一张
+// 进程内滑窗，阈值与窗口沿用登录守卫的配置；号码不存在同样计数（不成为
+// 注册状态探针）。诚实边界：进程内计数，服务重启即清零——它挡的是自动化
+// 撞库，不承诺跨重启累计。
+//
+// 调用方必须在**校验口令之前**先问这里：达阈值后口令正确也要回同一个 429，
+// 否则「回 429 还是回 200」本身又成了口令对错的答案。
+func (s *Service) rescueThrottled(phone string) (time.Duration, bool) {
+	pol := loginGuardPolicy()
+	now := nowForGuard()
+	s.rescueFailMu.Lock()
+	defer s.rescueFailMu.Unlock()
+	// 顺手清掉已出窗的记录：这张表只保留窗口内的失败，不会随「被试探过的
+	// 号码」只增不减（与 v3.68 登记表回收同一立场）。
+	for p := range s.rescueFails {
+		recentEvents(s.rescueFails, p, now, pol.window)
+	}
+	if len(s.rescueFails[phone]) < pol.limit {
+		return 0, false
+	}
+	return pol.window - now.Sub(s.rescueFails[phone][0]), true
+}
+
+// failRescuePassword 记一次自救通道的口令错误并回 401（调用方已确认未达阈值）。
+func (s *Service) failRescuePassword(w http.ResponseWriter, r *http.Request, phone string) {
+	s.rescueFailMu.Lock()
+	s.rescueFails[phone] = append(s.rescueFails[phone], nowForGuard())
+	s.rescueFailMu.Unlock()
+	shared.Fail(w, r, http.StatusUnauthorized, "手机号或口令不正确")
+}
+
+// rejectRescueThrottled 是自救通道申领的统一节流响应：照常支付一次等时哈希，
+// 让「被节流」的响应不比正常校验更快。
+func rejectRescueThrottled(w http.ResponseWriter, r *http.Request, password string, wait time.Duration) {
+	shared.VerifyPassword(password, "", "")
+	rateLimitResponse(w, r, wait,
+		fmt.Sprintf("尝试过于频繁，请 %s 后重试", humanWait(wait)))
+}
+
+// recentEvents 返回该手机号在窗口内的事件次数，并回收窗口外的记录——窗口内
+// 一条不剩时连 key 一起删（登记表不因「用过的号码」只增不减）。调用方持锁；
+// 就地压缩复用底层数组，写指针永远不会越过读指针。
+func recentEvents(log map[string][]time.Time, phone string, now time.Time, window time.Duration) int {
+	kept := log[phone][:0]
+	n := 0
+	for _, t := range log[phone] {
+		if now.Sub(t) < window {
+			kept = append(kept, t)
+			n++
+		}
+	}
+	if len(kept) == 0 {
+		delete(log, phone)
+	} else {
+		log[phone] = kept
+	}
+	return n
+}
+
 // lockResponse 统一锁定响应：429 + Retry-After，文案不区分账号是否存在。
 func lockResponse(w http.ResponseWriter, r *http.Request, wait time.Duration) {
-	secs := int(math.Ceil(wait.Seconds()))
-	w.Header().Set("Retry-After", strconv.Itoa(secs))
-	shared.Fail(w, r, http.StatusTooManyRequests,
+	rateLimitResponse(w, r, wait,
 		fmt.Sprintf("登录尝试过于频繁，账号已临时锁定，请在 %s 后重试", humanWait(wait)))
+}
+
+// rateLimitResponse 是所有限流类响应的统一形态：429 + Retry-After。
+func rateLimitResponse(w http.ResponseWriter, r *http.Request, wait time.Duration, msg string) {
+	secs := int(math.Ceil(wait.Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	shared.Fail(w, r, http.StatusTooManyRequests, msg)
 }
 
 func humanWait(d time.Duration) string {

@@ -474,6 +474,15 @@ func (s *Service) internalBookings(w http.ResponseWriter, r *http.Request) {
 }
 
 // bookingAction 是预约状态变更的统一入口：校验角色、归属、状态，再释放/占用时段。
+// bookingActionAllowed 判断预约当前状态是否允许执行要求 fromState 的动作；
+// fromState 为 "any" 时请求中与已确认都可操作。锁外预判与 Mutate 内复核共用。
+func bookingActionAllowed(status, fromState string) bool {
+	if status == fromState {
+		return true
+	}
+	return fromState == "any" && (status == "requested" || status == "confirmed")
+}
+
 func (s *Service) bookingAction(w http.ResponseWriter, r *http.Request,
 	wantRole, fromState, toState, auditAction string, release bool) {
 	uid, ok := requireRole(w, r, wantRole)
@@ -496,7 +505,7 @@ func (s *Service) bookingAction(w http.ResponseWriter, r *http.Request,
 		shared.Fail(w, r, http.StatusForbidden, "非本人预约")
 		return
 	}
-	if b.Status != fromState && !(fromState == "any" && (b.Status == "requested" || b.Status == "confirmed")) {
+	if !bookingActionAllowed(b.Status, fromState) {
 		shared.Fail(w, r, http.StatusConflict, "当前状态不允许该操作")
 		return
 	}
@@ -505,7 +514,12 @@ func (s *Service) bookingAction(w http.ResponseWriter, r *http.Request,
 		SessionID string `json:"session_id"`
 	}
 	_ = shared.Decode(r, &in)
-	updated, _, _ := s.bookings.Mutate(id, func(v *shared.Booking) error {
+	// Mutate 内复核：上面的判断基于锁外可能已被改写的快照——预约可在不持
+	// flowMu 的 listSlots 里被惰性置为 expired，不复核就会把它改回 confirmed。
+	updated, mutOK, err := s.bookings.Mutate(id, func(v *shared.Booking) error {
+		if !bookingActionAllowed(v.Status, fromState) {
+			return shared.ErrBadRequest
+		}
 		v.Status, v.DecidedAt = toState, shared.Now()
 		if in.Reason != "" {
 			v.Note = v.Note + "｜" + strings.TrimSpace(in.Reason)
@@ -515,6 +529,10 @@ func (s *Service) bookingAction(w http.ResponseWriter, r *http.Request,
 		}
 		return nil
 	})
+	if err != nil || !mutOK {
+		shared.Fail(w, r, http.StatusConflict, "当前状态不允许该操作")
+		return
+	}
 	if release {
 		s.releaseSlot(b.SlotID, b.ID)
 	} else if toState == "completed" {

@@ -474,10 +474,21 @@ func (s *Service) expirePending(r *http.Request, inv *shared.Invitation) bool {
 	if err != nil || time.Now().Before(t) {
 		return false
 	}
-	updated, _, _ := s.invitations.Mutate(inv.ID, func(v *shared.Invitation) error {
+	updated, mutOK, err := s.invitations.Mutate(inv.ID, func(v *shared.Invitation) error {
+		// 复核状态：本函数也会被不持 flowMu 的列表接口调用，快照可能已过期
+		//（邀请刚被接受/撤回），不复核就会把终态改写成 expired。
+		if v.State != "pending" || v.PayState == "retrying" {
+			return shared.ErrBadRequest
+		}
 		v.State, v.DecidedAt = "expired", shared.Now()
 		return nil
 	})
+	if err != nil || !mutOK {
+		if cur, ok := s.invitations.Get(inv.ID); ok {
+			*inv = cur
+		}
+		return false
+	}
 	*inv = updated
 	job := s.refundOrder(r, inv.OrderID, inv.SessionID, "", "邀请超时未接麦")
 	s.audit(r, "session-svc", "invitation.expire", inv.ID, "timeout-refund state="+job.State)
@@ -501,9 +512,12 @@ func (s *Service) listInvitations(w http.ResponseWriter, r *http.Request) {
 		}
 		return role == "admin" || v.UserID == uid
 	})
+	// 惰性过期会写状态：与接受/撤回互斥，否则并发时终态可被后写覆盖。
+	s.flowMu.Lock()
 	for i := range items {
 		s.expirePending(r, &items[i])
 	}
+	s.flowMu.Unlock()
 	shared.OK(w, r, map[string]any{"items": items, "total": len(items), "scope": scope})
 }
 
@@ -527,10 +541,17 @@ func (s *Service) cancelInvitation(w http.ResponseWriter, r *http.Request) {
 		shared.Fail(w, r, http.StatusConflict, "请款处理中，请稍后再撤回")
 		return
 	}
-	updated, _, _ := s.invitations.Mutate(inv.ID, func(v *shared.Invitation) error {
+	updated, mutOK, err := s.invitations.Mutate(inv.ID, func(v *shared.Invitation) error {
+		if v.State != "pending" || v.PayState == "retrying" {
+			return shared.ErrBadRequest
+		}
 		v.State, v.DecidedAt = "cancelled", shared.Now()
 		return nil
 	})
+	if err != nil || !mutOK {
+		shared.Fail(w, r, http.StatusConflict, "当前状态不允许撤回")
+		return
+	}
 	job := s.refundOrder(r, inv.OrderID, inv.SessionID, "", "用户主动撤回邀请")
 	s.audit(r, uid, "invitation.cancel", inv.ID, "user-cancelled-refund state="+job.State)
 	s.notify(r, inv.UserID, "邀请已撤回", refundNotice("你已撤回本次连麦邀请", job, inv.AmountFen, inv.PayWith))

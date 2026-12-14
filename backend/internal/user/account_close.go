@@ -2,7 +2,6 @@ package user
 
 import (
 	"context"
-	"crypto/subtle"
 	"fmt"
 	"log"
 	"net/http"
@@ -131,26 +130,14 @@ func (s *Service) closeAccount(w http.ResponseWriter, r *http.Request) {
 // 防探测与忘记密码同构：恒 200，口令正确且账号确实在冷静期才真正投递；
 // 口令错误与登录守卫共享计数（不给爆破开额外通道）。
 func (s *Service) requestCloseCancelCode(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Phone    string `json:"phone"`
-		Password string `json:"password"`
-	}
-	if err := shared.Decode(r, &in); err != nil {
-		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+	phone, password, ok := decodePhonePasswordRequest(w, r)
+	if !ok {
 		return
 	}
-	phone := strings.TrimSpace(in.Phone)
-	target := s.findByPhone(phone)
-	ok := false
-	if target != nil && target.Status == "closing" {
-		if good, _ := verifyStored(target.ID, target.Salt, target.PasswordHash, in.Password); good {
-			ok = true
-		}
-	} else {
-		// 不存在的号也付一次哈希成本，不泄露注册状态。
-		shared.VerifyPassword(in.Password, "", "")
-	}
-	if !ok {
+	// 不在冷静期（含号码不存在）与口令错误同一响应：账号是否处于注销流程
+	// 同样不可探测。verifyPhonePassword 对不存在的号也付一次哈希成本。
+	target, authenticated := s.verifyPhonePassword(phone, password)
+	if !authenticated || target.Status != "closing" {
 		// failLogin 自带响应（未锁定 401 / 达阈值 429），不要再补一次写——
 		// 锁定场景下二次写会破坏 429 响应体。
 		s.failLogin(w, r, phone, clientIPMask(r))
@@ -158,55 +145,28 @@ func (s *Service) requestCloseCancelCode(w http.ResponseWriter, r *http.Request)
 	}
 	s.loginCleared(phone)
 
-	now := time.Now()
-	id := smsCodeID(phone, closeScene)
-	var code string
-	apply := func(v *smsCode) error {
-		if retry := resetCooldown(v, now, shared.SMSResendCooldown(), shared.SMSDailyLimit()); retry > 0 {
-			return nil
-		}
-		code = newSMSCode()
-		applyNewCode(v, phone, code, now, shared.SMSCodeTTL(), closeScene)
-		return nil
+	code, retryAfter, err := s.issueSMSCode(phone, closeScene, time.Now())
+	if err != nil {
+		shared.Fail(w, r, http.StatusInternalServerError, "验证码发送失败，请稍后重试")
+		return
 	}
-	s.sweepStaleCodes(now) // v3.69：匿名可达的写入点，顺手触发惰性清扫
-	if _, okMut, errMut := s.codes.Mutate(id, apply); errMut != nil || !okMut {
-		s.codes.Create(smsCode{ID: id, Scene: closeScene})
-		_, _, _ = s.codes.Mutate(id, apply)
+	if retryAfter <= 0 {
+		dispatchSMSCode(phone, code, closeScene)
 	}
-	if code != "" {
-		smsDispatch(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), shared.SMSTimeout()+2*time.Second)
-			defer cancel()
-			if err := smsSend(ctx, phone, code, closeScene); err != nil {
-				log.Printf("[user] sms send failed phone=%s scene=%s: %v", shared.MaskPhone(phone), closeScene, err)
-			}
-		})
-	}
-	shared.OK(w, r, map[string]any{"sent": true, "ttl_seconds": int(shared.SMSCodeTTL().Seconds())})
+	shared.OK(w, r, smsIssueResponse(retryAfter, nil))
 }
 
 // cancelClose 冷静期撤销：手机号 + 口令 + 短信验证码三因子。
 // 统一 401 不区分失败原因——不区分「号没在冷静期」与「验证码错」。
 func (s *Service) cancelClose(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Phone    string `json:"phone"`
-		Password string `json:"password"`
-		Code     string `json:"code"`
-	}
-	if err := shared.Decode(r, &in); err != nil {
-		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+	in, ok := decodeSMSConfirmRequest(w, r)
+	if !ok {
 		return
 	}
-	phone := strings.TrimSpace(in.Phone)
-	code := strings.TrimSpace(in.Code)
+	phone := in.Phone
 	now := time.Now()
-	id := smsCodeID(phone, closeScene)
-	rec, hasCode := s.codes.Get(id)
-	if !hasCode || rec.CodeHash == "" || !rec.UsedAt.IsZero() || now.After(rec.ExpiresAt) ||
-		rec.Attempts >= shared.SMSMaxAttempts() ||
-		subtle.ConstantTimeCompare([]byte(smsCodeHash(id, code)), []byte(rec.CodeHash)) != 1 {
-		// 验证码无效同样计一次失败尝试（与登录守卫共享计数，不给枚举通道）。
+	// 验证码无效同样计一次失败尝试（与登录守卫共享计数，不给枚举通道）。
+	if !s.smsCodeValid(phone, closeScene, in.Code, now) {
 		s.failLogin(w, r, phone, clientIPMask(r))
 		return
 	}
@@ -224,11 +184,7 @@ func (s *Service) cancelClose(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.loginCleared(phone)
-	_, _, _ = s.codes.Mutate(id, func(v *smsCode) error {
-		v.UsedAt = now
-		v.CodeHash = ""
-		return nil
-	})
+	s.consumeSMSCode(phone, closeScene, now)
 	updated, ok, err := s.users.Mutate(target.ID, func(v *shared.User) error {
 		if v.Status != "closing" {
 			return shared.ErrBadRequest

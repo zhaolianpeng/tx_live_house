@@ -48,7 +48,10 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /internal/dashboard", s.dashboard)
 	mux.HandleFunc("POST /internal/safety/scan-callback", s.scanCallback)
 	mux.HandleFunc("POST /internal/safety/crisis", s.crisisIntake)
-	mux.HandleFunc("POST /api/v1/safety/scan-callback", s.scanCallback)
+	// v3.70：删除了同一处理函数的公网别名 POST /api/v1/safety/scan-callback。
+	// 扫描回调会断流、退款、记违规并通知用户，却没有任何身份校验——公网
+	// 别名等于把「强制终止任意会话」开放给任意登录用户。真实调用方
+	// （session-svc 的聊天扫描、冒烟脚本）一直走上面的 /internal 路径。
 	mux.HandleFunc("POST /api/v1/safety/cases", s.report)
 	mux.HandleFunc("GET /api/v1/safety/cases", s.listCases)
 	mux.HandleFunc("POST /api/v1/safety/cases/{id}/decision", s.decide)
@@ -111,7 +114,14 @@ func (s *Service) addEvidence(caseID, sessionID, digest, note string) shared.Evi
 	return e
 }
 
+// scanCallback 接收扫描结果。只登记在 /internal/safety/scan-callback 下，由
+// 中间件校验内部令牌：它触发的 enforce 会断流、退款、记违规并通知用户，
+// 不能由外部请求驱动。
 func (s *Service) scanCallback(w http.ResponseWriter, r *http.Request) {
+	if !shared.IsInternal(r) {
+		shared.Fail(w, r, http.StatusForbidden, "扫描回调仅限服务间调用")
+		return
+	}
 	var in struct {
 		SessionID    string `json:"session_id"`
 		Category     string `json:"category"`

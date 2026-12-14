@@ -240,17 +240,20 @@ export default function Room({ sessionId }: { sessionId: string }) {
     }
   }
 
-  /** 真实跨端协商：每台设备只建一个 PeerConnection，信令经服务端中转。 */
-  async function startPeer() {
+  /** 真实跨端协商：每台设备只建一个 PeerConnection，信令经服务端中转。
+   *  choiceOverride 用于「刚改了摄像头选择」的场景：此时 cameraChoice 这个
+   *  state 尚未生效，读到的是旧值，会把刚关掉的摄像头重新打开。 */
+  async function startPeer(choiceOverride?: CameraChoice) {
     if (!session?.room_id || !user?.id) return
-    if (user.role === 'user' && cameraChoice === 'unset') {
+    const choice = choiceOverride ?? cameraChoice
+    if (user.role === 'user' && choice === 'unset') {
       toast('请先选择摄像头', '连麦后需先明确是否开启本地摄像头', 'error')
       return
     }
     const token = await ensureToken()
     if (!token) { toast('房间令牌不可用', '无法建立跨端链路', 'error'); return }
-    if (user.role === 'user' && (cameraChoice === 'video' || cameraChoice === 'audio')) {
-      await acquireLocalStream(cameraChoice)
+    if (user.role === 'user' && (choice === 'video' || choice === 'audio')) {
+      await acquireLocalStream(choice)
     }
     if (user.role !== 'user' && !streamRef.current) {
       await acquireLocalStream('video')
@@ -326,7 +329,7 @@ export default function Room({ sessionId }: { sessionId: string }) {
       setChooserOpen(false)
       stopMedia()
       if (choice === 'video' || choice === 'audio') await acquireLocalStream(choice)
-      if (wasPeer) await startPeer()
+      if (wasPeer) await startPeer(choice)
       toast('已记录你的摄像头选择', cameraChoiceName[choice])
     } catch (e) {
       toast('设置失败', (e as Error).message, 'error')

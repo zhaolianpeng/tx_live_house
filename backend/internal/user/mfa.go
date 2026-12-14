@@ -225,12 +225,20 @@ func (s *Service) verifyMFA(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// 用掉即删：恢复码是一次性的，留在列表里等于允许重放。
+		// 按**值**在同一次写入里查找并删除——此前用的是锁外快照算出的下标，
+		// 两个请求并发用掉不同恢复码时会错位：用掉 A 却删了 B，A 留在表里可重放。
 		updated, ok, err := s.users.Mutate(uid, func(v *shared.User) error {
-			out := v.MFARecovery[:0]
-			for i, c := range v.MFARecovery {
-				if i != hit {
-					out = append(out, c)
+			out := make([]string, 0, len(v.MFARecovery))
+			found := false
+			for _, c := range v.MFARecovery {
+				if !found && c == check {
+					found = true
+					continue
 				}
+				out = append(out, c)
+			}
+			if !found {
+				return shared.ErrBadRequest // 已被并发请求用掉
 			}
 			v.MFARecovery = out
 			return nil

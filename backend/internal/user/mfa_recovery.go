@@ -1,12 +1,9 @@
 package user
 
 import (
-	"context"
-	"crypto/subtle"
 	"log"
 	"net/http"
 	"strings"
-	"time"
 
 	"liveplatform/internal/shared"
 )
@@ -34,110 +31,44 @@ const mfaRecoveryScene = "mfa_recovery"
 
 // requestMFARecovery 申领恢复验证码。恒 200（同 v3.8，账号存在性不可探测）。
 func (s *Service) requestMFARecovery(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Phone string `json:"phone"`
-	}
-	if err := shared.Decode(r, &in); err != nil {
-		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+	phone, ok := decodePhoneRequest(w, r)
+	if !ok {
 		return
 	}
-	phone := strings.TrimSpace(in.Phone)
-	if len(phone) < 11 {
-		shared.Fail(w, r, http.StatusBadRequest, "手机号格式不符合要求")
-		return
-	}
-	now := nowForReset()
-	id := smsCodeID(phone, mfaRecoveryScene)
-	ttl := shared.SMSCodeTTL()
-	cooldown := shared.SMSResendCooldown()
-	daily := shared.SMSDailyLimit()
-
-	var retryAfter time.Duration
-	var code string
-	apply := func(v *smsCode) error {
-		retryAfter = resetCooldown(v, now, cooldown, daily)
-		if retryAfter > 0 {
-			return nil
-		}
-		code = newSMSCode()
-		applyNewCode(v, phone, code, now, ttl, mfaRecoveryScene)
-		return nil
-	}
-	s.sweepStaleCodes(now) // v3.69：匿名可达的写入点，顺手触发惰性清扫
-	_, ok, err := s.codes.Mutate(id, apply)
+	code, retryAfter, err := s.issueSMSCode(phone, mfaRecoveryScene, nowForReset())
 	if err != nil {
 		shared.Fail(w, r, http.StatusInternalServerError, "验证码发送失败，请稍后重试")
 		return
 	}
-	if !ok {
-		s.codes.Create(smsCode{ID: id, Scene: mfaRecoveryScene})
-		if _, ok2, err2 := s.codes.Mutate(id, apply); err2 != nil || !ok2 {
-			retryAfter = cooldown
-		}
+	// 只有账号存在才真正投递（不向未注册号码发短信），但响应与记录对所有号码一致。
+	if retryAfter <= 0 && s.findByPhone(phone) != nil {
+		dispatchSMSCode(phone, code, mfaRecoveryScene)
 	}
-	exists := s.findByPhone(phone)
-	if retryAfter <= 0 && exists != nil {
-		sent := code
-		smsDispatch(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), shared.SMSTimeout()+2*time.Second)
-			defer cancel()
-			if err := smsSend(ctx, phone, sent, mfaRecoveryScene); err != nil {
-				log.Printf("[user] sms send failed phone=%s scene=%s: %v", shared.MaskPhone(phone), mfaRecoveryScene, err)
-			}
-		})
-	}
-	out := map[string]any{"sent": true, "ttl_seconds": int(ttl.Seconds())}
-	if retryAfter > 0 {
-		out["retry_after"] = int(retryAfter.Seconds()) + 1
-	}
-	shared.OK(w, r, out)
+	shared.OK(w, r, smsIssueResponse(retryAfter, nil))
 }
 
 // confirmMFARecovery 校验验证码并重置恢复码。
 // MFA 未开启的账号统一模糊 401（与验证码错误同文案，不透露账号安全配置）。
 func (s *Service) confirmMFARecovery(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Phone string `json:"phone"`
-		Code  string `json:"code"`
-	}
-	if err := shared.Decode(r, &in); err != nil {
-		shared.Fail(w, r, http.StatusBadRequest, err.Error())
-		return
-	}
-	phone := strings.TrimSpace(in.Phone)
-	code := strings.TrimSpace(in.Code)
-	if len(phone) < 11 || len(code) != 6 {
-		shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
+	in, ok := decodeSMSConfirmRequest(w, r)
+	if !ok {
 		return
 	}
 	now := nowForReset()
-	id := smsCodeID(phone, mfaRecoveryScene)
-	rec, ok := s.codes.Get(id)
-	if !ok || rec.CodeHash == "" || !rec.UsedAt.IsZero() || now.After(rec.ExpiresAt) ||
-		rec.Attempts >= shared.SMSMaxAttempts() {
-		shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
-		return
-	}
-	if subtle.ConstantTimeCompare([]byte(smsCodeHash(id, code)), []byte(rec.CodeHash)) != 1 {
+	if !s.smsCodeValid(in.Phone, mfaRecoveryScene, in.Code, now) {
 		// 失败计数：达上限即作废本条码，挡住 6 位码枚举。
-		_, _, _ = s.codes.Mutate(id, func(v *smsCode) error {
-			v.Attempts++
-			if v.Attempts >= shared.SMSMaxAttempts() {
-				v.CodeHash = ""
-				v.ExpiresAt = now
-			}
-			return nil
-		})
-		shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
+		s.failSMSCode(in.Phone, mfaRecoveryScene, now)
+		rejectSMSCode(w, r)
 		return
 	}
+	phone := in.Phone
 	target := s.findByPhone(phone)
 	if target == nil || !target.MFAEnabled {
 		// 账号不存在 / 未开 MFA：统一模糊文案（账号安全配置不可探测）。
 		// 刻意不检查「恢复码是否用尽」：码是否可用只有用户自己知道——
 		// 码存在丢失设备里的人和码用尽的人一样被锁在门外，服务端无法
 		// 区分这两种情况，强求「用尽」只会把前者也锁死。
-		shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
+		rejectSMSCode(w, r)
 		return
 	}
 
@@ -165,11 +96,7 @@ func (s *Service) confirmMFARecovery(w http.ResponseWriter, r *http.Request) {
 	pushTokenVersion(r.Context(), updated.ID, updated.TokenVer)
 	s.revokeAllSessions(r.Context(), updated.ID, "mfa_recovery_reset")
 	s.loginCleared(phone)
-	_, _, _ = s.codes.Mutate(id, func(v *smsCode) error {
-		v.UsedAt = now
-		v.CodeHash = ""
-		return nil
-	})
+	s.consumeSMSCode(phone, mfaRecoveryScene, now)
 	_ = shared.Post(r.Context(), "risk", "/internal/audit", map[string]any{
 		"actor": target.ID, "action": "auth.mfa.recovery_reset", "target": target.ID,
 		"payload": "sms-code; recovery codes re-issued; tokens rotated",

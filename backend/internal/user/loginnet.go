@@ -166,10 +166,9 @@ func (s *Service) loginNetsMine(w http.ResponseWriter, r *http.Request) {
 		shared.Fail(w, r, http.StatusUnauthorized, "未登录")
 		return
 	}
-	all := s.netsOf(uid)
 	// v3.53 保存期限治理：读取前先清掉超过保存期的网段记录（惰性清理）。
 	s.pruneLoginNets(uid)
-	all = s.netsOf(uid)
+	all := s.netsOf(uid)
 	sort.Slice(all, func(i, j int) bool { return all[i].LastSeenAt.After(all[j].LastSeenAt) })
 	if len(all) > loginNetRecentLimit {
 		all = all[:loginNetRecentLimit]

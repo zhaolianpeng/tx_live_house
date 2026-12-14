@@ -121,9 +121,14 @@ func (s *Service) internalAppeals(w http.ResponseWriter, r *http.Request) {
 // 没人看板的时候告警送出去也没人读，管理员来查的那一刻正是告警最有用的时刻；
 // 每单只告一次（AlertedAt 幂等），不会把站内信变成噪声。
 func (s *Service) checkSLABreaches(r *http.Request) {
-	now := time.Now().Format(time.RFC3339)
 	breached := s.appeals.Find(func(a shared.Appeal) bool {
-		return a.State == "pending" && a.AlertedAt == "" && a.SLADueAt != "" && a.SLADueAt < now
+		if a.State != "pending" || a.AlertedAt != "" || a.SLADueAt == "" {
+			return false
+		}
+		// 按时间比较而不是字符串比较：RFC3339 字符串带不同时区偏移时字典序
+		// 不等于时间先后。
+		due, err := time.Parse(time.RFC3339, a.SLADueAt)
+		return err == nil && due.Before(time.Now())
 	})
 	for _, a := range breached {
 		updated, ok, _ := s.appeals.Mutate(a.ID, func(v *shared.Appeal) error {
@@ -145,7 +150,8 @@ func (s *Service) checkSLABreaches(r *http.Request) {
 			log.Printf("[safety] SLA 告警：取管理员列表失败：%v", err)
 			continue
 		}
-		overdue := time.Now().Add(time.Duration(AppealSLAHours()) * time.Hour).Sub(mustParseTime(a.SLADueAt))
+		// 实际超时 = 现在 − 到期时刻（此前多加了一个完整的 SLA 时长）。
+		overdue := time.Since(mustParseTime(a.SLADueAt))
 		for _, adm := range admins.Items {
 			_ = shared.Post(r.Context(), "notify", "/internal/notifications", map[string]any{
 				"user_id": adm.ID, "title": "申诉复核超时",

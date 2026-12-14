@@ -14,7 +14,7 @@ export default function HostConsole() {
   const [reviews, setReviews] = useState<Review[]>([])
   const [applyOpen, setApplyOpen] = useState(false)
   const [applyForm, setApplyForm] = useState({
-    display_name: '', category: 'language', bio: '', credential: '', rate_per_min_fen: 800,
+    display_name: '', category: '', bio: '', credential: '', rate_per_min_fen: 800,
   })
   const [current, setCurrent] = useState<Broadcast | null>(null)
   const [incoming, setIncoming] = useState<Invitation[]>([])
@@ -49,6 +49,10 @@ export default function HostConsole() {
     setAllMine(mineAll)
     setProfiles(approved)
     setCategories(c.items || [])
+    // 表单默认类目必须在受控清单内（此前默认 'language' 只是历史数据的展示映射，
+    // 已不是可申请的类目）：不在清单里就落到第一项。
+    const codes: string[] = (c.items || []).map((x: any) => x.code)
+    setApplyForm((prev) => codes.includes(prev.category) || !codes.length ? prev : { ...prev, category: codes[0] })
     setReviews(rv.items || [])
     setProviderId((prev) => prev || (approved[0]?.id || ''))
     const list: Broadcast[] = b.items || []
@@ -136,7 +140,9 @@ export default function HostConsole() {
     try {
       await post('/api/v1/providers', applyForm)
       setApplyOpen(false)
-      setApplyForm({ display_name: '', category: 'language', bio: '', credential: '', rate_per_min_fen: 800 })
+      setApplyForm({ display_name: '', category: '', bio: '', credential: '', rate_per_min_fen: 800 })
+      // 复位后再对齐一次清单（类目已加载时不会重新走 load）。
+      setApplyForm((prev) => categories.some((x: any) => x.code === prev.category) ? prev : { ...prev, category: categories[0]?.code || '' })
       toast('入驻申请已提交', '管理员审核通过后，重新登录即可使用主播端开播能力')
       reload()
       await load()

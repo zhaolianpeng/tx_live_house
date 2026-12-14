@@ -111,8 +111,15 @@ export default function Wallet() {
           toast('需要动态码', '该账号已启用两步验证：退现前请在下方输入验证器动态码', 'error')
           return
         }
-        setSuTicket(await stepUp(suCode))
+        // 票据必须用本次取到的返回值：setState 不会同步生效，沿用 suTicket
+        // 会把空票据带进紧接着的这次请求，两步验证用户退现必然被拒。
+        const ticket = await stepUp(suCode)
+        setSuTicket(ticket)
         setSuCode('')
+        const r = await post<any>('/api/v1/coins/refund', { coins, reason: reason.trim() }, stepUpHeaders(ticket))
+        toast('退款已受理', `${r.refunded_coins} 金币按 1:10 折 ${fmtFen(r.refunded_fen)} 原路退回`)
+        setRefundOpen(false); setRefundCoins(''); setReason(''); load()
+        return
       }
       const r = await post<any>('/api/v1/coins/refund', { coins, reason: reason.trim() }, stepUpHeaders(suTicket))
       toast('退款已受理', `${r.refunded_coins} 金币按 1:10 折 ${fmtFen(r.refunded_fen)} 原路退回`)
@@ -386,7 +393,3 @@ export default function Wallet() {
   )
 }
 
-// 供邀请弹窗复用的「余额 → 金币」提示，避免两处各写一套换算。
-export function coinsHint(fen: number): string {
-  return `${coinsFromFen(fen)} 金币（约 ${fmtFen(fen)}）`
-}

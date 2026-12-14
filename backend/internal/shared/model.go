@@ -692,12 +692,14 @@ type AuditAnchor struct {
 func (a AuditAnchor) GetID() string { return a.ID }
 
 type RiskEvent struct {
-	ID        string `json:"id"`
-	UserID    string `json:"user_id"`
-	Scene     string `json:"scene"`
-	Score     int    `json:"score"`
-	Decision  string `json:"decision"`
-	Reason    string `json:"reason"`
+	ID       string `json:"id"`
+	UserID   string `json:"user_id"`
+	Scene    string `json:"scene"`
+	Score    int    `json:"score"`
+	Decision string `json:"decision"`
+	Reason   string `json:"reason"`
+	// v3.70：本次风控涉及的金额（分），用于单日累计消费上限；无金额的 scene 为 0。
+	AmountFen int    `json:"amount_fen,omitempty"`
 	CreatedAt string `json:"created_at"`
 }
 

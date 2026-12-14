@@ -1,11 +1,8 @@
 package user
 
 import (
-	"context"
-	"crypto/subtle"
 	"log"
 	"net/http"
-	"strings"
 	"time"
 
 	"liveplatform/internal/shared"
@@ -29,9 +26,9 @@ import (
 // 防探测口径（与忘记密码完全一致）：
 //   - 申领恒 200：不区分「号码不存在」「口令错误」与「未锁定」——
 //     但只有「口令正确 且 当前确实被锁」才真正投递验证码；
-//   - 错口令 401，与登录守卫共享失败计数（已锁定时不再续写计数，
-//     锁定本身就是上限）；
-//   - 错验证码 401，单码 5 次机会，与登录失败共用计数语义；
+//   - 错口令 401，与登录守卫同一阈值与窗口，按手机号单独限次（账号已处于
+//     锁定态，守卫计数对它没有约束力，见 failRescuePassword）；
+//   - 错验证码 401，单码 5 次机会，用尽即作废本条码；
 //   - 未锁定时 confirm 幂等返回 unlocked=false——重复点击无害，
 //     不必为「已经自己解锁了」的场景制造错误码。
 //
@@ -43,41 +40,23 @@ const guardUnlockScene = "guard_unlock"
 
 // requestGuardUnlock 解锁第一步：手机号 + 口令申领验证码。
 func (s *Service) requestGuardUnlock(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Phone    string `json:"phone"`
-		Password string `json:"password"`
-	}
-	if err := shared.Decode(r, &in); err != nil {
-		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+	phone, password, ok := decodePhonePasswordRequest(w, r)
+	if !ok {
 		return
 	}
-	phone := strings.TrimSpace(in.Phone)
-	if len(phone) < 11 {
-		shared.Fail(w, r, http.StatusBadRequest, "手机号格式不符合要求")
+	// v3.70：口令错误按手机号限次，且限次先于口令校验（账号已处于锁定态，
+	// 登录守卫的计数对这里没有约束力）。
+	if wait, limited := s.rescueThrottled(phone); limited {
+		rejectRescueThrottled(w, r, password, wait)
 		return
 	}
-
-	now := time.Now()
-	id := smsCodeID(phone, guardUnlockScene)
-	var code string
-	var locked bool
-	authenticated := false
-
-	target := s.findByPhone(phone)
-	if target != nil {
-		if good, unsealErr := verifyStored(target.ID, target.Salt, target.PasswordHash, in.Password); unsealErr != nil {
-			logUnsealFailure(target.ID, unsealErr)
-		} else if good {
-			authenticated = true
-			locked = s.loginLockedFor(phone) > 0
-		}
-	} else {
-		// 不存在的号也付一次哈希成本，不泄露注册状态。
-		shared.VerifyPassword(in.Password, "", "")
+	locked := false
+	_, authenticated := s.verifyPhonePassword(phone, password)
+	if authenticated {
+		locked = s.loginLockedFor(phone) > 0
 	}
 	if !authenticated {
-		// 已锁定的账号不再追加失败计数——锁定本身就是计数上限。
-		shared.Fail(w, r, http.StatusUnauthorized, "手机号或口令不正确")
+		s.failRescuePassword(w, r, phone)
 		return
 	}
 	if !locked {
@@ -88,107 +67,53 @@ func (s *Service) requestGuardUnlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ttl := shared.SMSCodeTTL()
-	cooldown := shared.SMSResendCooldown()
-	daily := shared.SMSDailyLimit()
-	var retryAfter time.Duration
-	apply := func(v *smsCode) error {
-		retryAfter = resetCooldown(v, now, cooldown, daily)
-		if retryAfter > 0 {
-			return nil
-		}
-		code = newSMSCode()
-		applyNewCode(v, phone, code, now, ttl, guardUnlockScene)
-		return nil
-	}
-	s.sweepStaleCodes(now) // v3.69：匿名可达的写入点，顺手触发惰性清扫
-	if _, ok, err := s.codes.Mutate(id, apply); err != nil {
+	code, retryAfter, err := s.issueSMSCode(phone, guardUnlockScene, time.Now())
+	if err != nil {
 		shared.Fail(w, r, http.StatusInternalServerError, "验证码发送失败，请稍后重试")
 		return
-	} else if !ok {
-		s.codes.Create(smsCode{ID: id, Scene: guardUnlockScene})
-		if _, ok2, err2 := s.codes.Mutate(id, apply); err2 != nil || !ok2 {
-			retryAfter = cooldown
-		}
 	}
-
-	if retryAfter <= 0 && code != "" {
-		sent := code
-		smsDispatch(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), shared.SMSTimeout()+2*time.Second)
-			defer cancel()
-			if err := smsSend(ctx, phone, sent, guardUnlockScene); err != nil {
-				log.Printf("[user] sms send failed phone=%s scene=%s: %v", shared.MaskPhone(phone), guardUnlockScene, err)
-			}
-		})
+	if retryAfter <= 0 {
+		dispatchSMSCode(phone, code, guardUnlockScene)
 	}
-	out := map[string]any{"sent": true, "locked": true, "ttl_seconds": int(ttl.Seconds())}
-	if retryAfter > 0 {
-		out["retry_after"] = int(retryAfter.Seconds()) + 1
-	}
-	shared.OK(w, r, out)
+	shared.OK(w, r, smsIssueResponse(retryAfter, map[string]any{"locked": true}))
 }
 
 // confirmGuardUnlock 解锁第二步：手机号 + 口令 + 验证码三因子。
 func (s *Service) confirmGuardUnlock(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Phone    string `json:"phone"`
-		Password string `json:"password"`
-		Code     string `json:"code"`
-	}
-	if err := shared.Decode(r, &in); err != nil {
-		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+	in, ok := decodeSMSConfirmRequest(w, r)
+	if !ok {
 		return
 	}
-	phone := strings.TrimSpace(in.Phone)
-	code := strings.TrimSpace(in.Code)
 	now := time.Now()
-	id := smsCodeID(phone, guardUnlockScene)
-
-	rec, hasCode := s.codes.Get(id)
-	if !hasCode || rec.CodeHash == "" || !rec.UsedAt.IsZero() || now.After(rec.ExpiresAt) ||
-		rec.Attempts >= shared.SMSMaxAttempts() ||
-		subtle.ConstantTimeCompare([]byte(smsCodeHash(id, code)), []byte(rec.CodeHash)) != 1 {
-		shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
+	if !s.smsCodeValid(in.Phone, guardUnlockScene, in.Code, now) {
+		// v3.70：错码同样消耗尝试次数——此前解冻与解锁的确认步骤不计次，
+		// 与「单码 5 次机会」的声明及另外三个场景相矛盾。
+		s.failSMSCode(in.Phone, guardUnlockScene, now)
+		rejectSMSCode(w, r)
 		return
 	}
-	target := s.findByPhone(phone)
+	target, good := s.verifyPhonePassword(in.Phone, in.Password)
 	if target == nil {
-		shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
+		rejectSMSCode(w, r)
 		return
-	}
-	good, unsealErr := verifyStored(target.ID, target.Salt, target.PasswordHash, in.Password)
-	if unsealErr != nil {
-		logUnsealFailure(target.ID, unsealErr)
 	}
 	if !good {
 		// 口令错同样消耗验证码尝试次数（三因子缺一不可，不给拆分爆破留通道）。
-		_, _, _ = s.codes.Mutate(id, func(v *smsCode) error {
-			v.Attempts++
-			if v.Attempts >= shared.SMSMaxAttempts() {
-				v.CodeHash = ""
-				v.ExpiresAt = now
-			}
-			return nil
-		})
-		shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
+		s.failSMSCode(in.Phone, guardUnlockScene, now)
+		rejectSMSCode(w, r)
 		return
 	}
 
 	// 标记验证码已用（一次性），无论是否真的需要解锁。
-	_, _, _ = s.codes.Mutate(id, func(v *smsCode) error {
-		v.UsedAt = now
-		v.CodeHash = ""
-		return nil
-	})
+	s.consumeSMSCode(in.Phone, guardUnlockScene, now)
 
-	if s.loginLockedFor(phone) <= 0 {
+	if s.loginLockedFor(in.Phone) <= 0 {
 		// 锁定期已自然结束（或本来就没锁）：幂等成功，不重复审计。
 		shared.OK(w, r, map[string]any{"unlocked": false, "locked": false,
 			"message": "账号当前未处于锁定状态"})
 		return
 	}
-	s.unlockLoginGuard(phone)
+	s.unlockLoginGuard(in.Phone)
 
 	_ = shared.Post(r.Context(), "risk", "/internal/audit", map[string]any{
 		"actor": target.ID, "action": "auth.login.unlock_self", "target": target.ID,

@@ -91,7 +91,6 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/sessions/{id}/start", s.start)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/heartbeat", s.heartbeat)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/end", s.end)
-	mux.HandleFunc("POST /api/v1/sessions/{id}/terminate", s.terminate)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/camera", s.setCamera)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/messages", s.postMessage)
 	mux.HandleFunc("GET /api/v1/sessions/{id}/messages", s.listMessages)
@@ -388,6 +387,14 @@ func (s *Service) end(w http.ResponseWriter, r *http.Request) {
 }
 
 // terminate 强制断流。由 safety-svc 或管理后台调用，幂等且不可被业务侧跳过。
+//
+// v3.70：删除了公网路由 POST /api/v1/sessions/{id}/terminate——它与内部路由
+// 指向同一个处理函数，却没有任何身份校验，而网关对该路径不设角色规则，
+// 等于任意登录用户都能终止别人的会话并触发退款。管理端的入口一直是
+// POST /api/v1/admin/terminate（经 admin-svc 走内部路由）。这里刻意不在
+// 函数内校验内部令牌：即时匹配的超时与取消流程会在进程内直接调用本函数
+// （见 instant.go），那种调用没有令牌；对外暴露面由路由表与 /internal/*
+// 的中间件令牌校验共同约束。
 func (s *Service) terminate(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Reason string `json:"reason"`

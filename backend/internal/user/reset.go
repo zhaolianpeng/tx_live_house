@@ -84,72 +84,196 @@ func newSMSCode() string {
 	return fmt.Sprintf("%06d", n.Int64())
 }
 
-// requestPasswordReset 申领验证码。恒 200（账号存在性不可探测）。
-func (s *Service) requestPasswordReset(w http.ResponseWriter, r *http.Request) {
+// ---------------------------------------------------------------------------
+// 验证码的公共流程。五个场景（重置口令 / 注销撤销 / 应急解冻 / 锁定解锁 /
+// MFA 恢复）此前各自复制了一份「申领、投递、校验、失败计数」，规则一旦调整
+// 就要改五处——下面把这些流程收成唯一实现，各场景只保留自己的前置条件与
+// 响应字段。
+// ---------------------------------------------------------------------------
+
+// decodePhoneRequest 解析只含 phone 的请求体；格式不符时已写好 400。
+func decodePhoneRequest(w http.ResponseWriter, r *http.Request) (string, bool) {
 	var in struct {
 		Phone string `json:"phone"`
 	}
 	if err := shared.Decode(r, &in); err != nil {
 		shared.Fail(w, r, http.StatusBadRequest, err.Error())
-		return
+		return "", false
 	}
-	phone := strings.TrimSpace(in.Phone)
+	return phoneOrNull(w, r, in.Phone)
+}
+
+// decodePhonePasswordRequest 解析含 phone 与 password 的请求体；格式不符时
+// 已写好 400。
+func decodePhonePasswordRequest(w http.ResponseWriter, r *http.Request) (phone, password string, ok bool) {
+	var in struct {
+		Phone    string `json:"phone"`
+		Password string `json:"password"`
+	}
+	if err := shared.Decode(r, &in); err != nil {
+		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+		return "", "", false
+	}
+	phone, ok = phoneOrNull(w, r, in.Phone)
+	return phone, in.Password, ok
+}
+
+func phoneOrNull(w http.ResponseWriter, r *http.Request, raw string) (string, bool) {
+	phone := strings.TrimSpace(raw)
 	if len(phone) < 11 {
 		shared.Fail(w, r, http.StatusBadRequest, "手机号格式不符合要求")
-		return
+		return "", false
 	}
-	now := nowForReset()
-	id := smsCodeID(phone, resetScene)
-	ttl := shared.SMSCodeTTL()
-	cooldown := shared.SMSResendCooldown()
-	daily := shared.SMSDailyLimit()
+	return phone, true
+}
 
-	var retryAfter time.Duration
-	var code string
+// smsConfirmInput 是「手机号 + 验证码（可选口令）」确认请求的公共部分。
+type smsConfirmInput struct {
+	Phone    string
+	Code     string
+	Password string
+}
+
+// decodeSMSConfirmRequest 解析验证码确认请求。手机号或验证码格式不符时按
+// 「验证码无效」处理并返回 false——格式错误同样不透露账号信息。
+func decodeSMSConfirmRequest(w http.ResponseWriter, r *http.Request) (smsConfirmInput, bool) {
+	var in struct {
+		Phone    string `json:"phone"`
+		Code     string `json:"code"`
+		Password string `json:"password"`
+	}
+	if err := shared.Decode(r, &in); err != nil {
+		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+		return smsConfirmInput{}, false
+	}
+	out := smsConfirmInput{
+		Phone:    strings.TrimSpace(in.Phone),
+		Code:     strings.TrimSpace(in.Code),
+		Password: in.Password,
+	}
+	if len(out.Phone) < 11 || len(out.Code) != 6 {
+		rejectSMSCode(w, r)
+		return smsConfirmInput{}, false
+	}
+	return out, true
+}
+
+// rejectSMSCode 是验证码未通过时的统一响应：不区分「没发过 / 已过期 / 已用 /
+// 错误 / 次数用尽」，也不区分账号状态。
+func rejectSMSCode(w http.ResponseWriter, r *http.Request) {
+	shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
+}
+
+// issueSMSCode 按场景申领一条验证码：重发冷却、日限额、只存 HMAC 校验值都在
+// 这里统一处理。返回本次生成的明文码；处于冷却时 code 为空、retryAfter > 0。
+// 调用方决定是否真正投递（未注册的号码只建记录、不发短信）。
+func (s *Service) issueSMSCode(phone, scene string, now time.Time) (code string, retryAfter time.Duration, err error) {
+	id := smsCodeID(phone, scene)
+	cooldown := shared.SMSResendCooldown()
 	// Mutate → Create → Mutate：与登录守卫同构，并发首申不会丢计数。
 	// 新建的空记录 DayStart 为零值，resetCooldown 判为「新窗口」直接放行，
 	// 因此两条路径走的是同一段应用逻辑。
 	apply := func(v *smsCode) error {
-		retryAfter = resetCooldown(v, now, cooldown, daily)
+		retryAfter = resetCooldown(v, now, cooldown, shared.SMSDailyLimit())
 		if retryAfter > 0 {
 			return nil
 		}
 		code = newSMSCode()
-		applyNewCode(v, phone, code, now, ttl, resetScene)
+		applyNewCode(v, phone, code, now, shared.SMSCodeTTL(), scene)
 		return nil
 	}
-	s.sweepStaleCodes(now) // v3.69：匿名可达的写入点，顺手触发惰性清扫
+	s.sweepStaleCodes(now) // 匿名可达的写入点，顺手触发惰性清扫（v3.69）
 	_, ok, err := s.codes.Mutate(id, apply)
 	if err != nil {
-		shared.Fail(w, r, http.StatusInternalServerError, "验证码发送失败，请稍后重试")
-		return
+		return "", 0, err
 	}
 	if !ok {
 		// Create 是幂等创建（按主键不存在则插入、存在则原样返回），无 error 返回。
-		s.codes.Create(smsCode{ID: id, Scene: resetScene})
+		s.codes.Create(smsCode{ID: id, Scene: scene})
 		if _, ok2, err2 := s.codes.Mutate(id, apply); err2 != nil || !ok2 {
 			retryAfter = cooldown
 		}
 	}
+	return code, retryAfter, nil
+}
 
-	// 只有账号存在才真正投递（不向未注册号码发短信），但响应与记录对所有号码一致。
-	exists := s.findByPhone(phone)
-	if retryAfter <= 0 && exists != nil {
-		sent := code
-		smsDispatch(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), shared.SMSTimeout()+2*time.Second)
-			defer cancel()
-			if err := smsSend(ctx, phone, sent, resetScene); err != nil {
-				log.Printf("[user] sms send failed phone=%s scene=%s: %v", shared.MaskPhone(phone), resetScene, err)
-			}
-		})
+// dispatchSMSCode 异步投递验证码（响应耗时与投递结果无关；失败只记日志）。
+func dispatchSMSCode(phone, code, scene string) {
+	smsDispatch(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), shared.SMSTimeout()+2*time.Second)
+		defer cancel()
+		if err := smsSend(ctx, phone, code, scene); err != nil {
+			log.Printf("[user] sms send failed phone=%s scene=%s: %v",
+				shared.MaskPhone(phone), scene, err)
+		}
+	})
+}
+
+// smsIssueResponse 是申领接口的响应体：恒 sent=true（存在性不可探测），
+// 冷却中附带 retry_after。extra 是各场景自己的附加字段。
+func smsIssueResponse(retryAfter time.Duration, extra map[string]any) map[string]any {
+	out := map[string]any{"sent": true, "ttl_seconds": int(shared.SMSCodeTTL().Seconds())}
+	for k, v := range extra {
+		out[k] = v
 	}
-
-	out := map[string]any{"sent": true, "ttl_seconds": int(ttl.Seconds())}
 	if retryAfter > 0 {
 		out["retry_after"] = int(retryAfter.Seconds()) + 1
 	}
-	shared.OK(w, r, out)
+	return out
+}
+
+// smsCodeValid 取出某场景当前的验证码记录并校验。无效的统一表现为什么都
+// 查不到——调用方只需处理「有效」与「无效」两种结果。
+func (s *Service) smsCodeValid(phone, scene, code string, now time.Time) bool {
+	id := smsCodeID(phone, scene)
+	rec, ok := s.codes.Get(id)
+	if !ok || rec.CodeHash == "" || !rec.UsedAt.IsZero() || now.After(rec.ExpiresAt) ||
+		rec.Attempts >= shared.SMSMaxAttempts() {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(smsCodeHash(id, code)), []byte(rec.CodeHash)) == 1
+}
+
+// failSMSCode 记一次验证码校验失败：达上限即作废本条码，挡住 6 位码枚举。
+func (s *Service) failSMSCode(phone, scene string, now time.Time) {
+	id := smsCodeID(phone, scene)
+	_, _, _ = s.codes.Mutate(id, func(v *smsCode) error {
+		v.Attempts++
+		if v.Attempts >= shared.SMSMaxAttempts() {
+			v.CodeHash = ""
+			v.ExpiresAt = now
+		}
+		return nil
+	})
+}
+
+// consumeSMSCode 把一条已校验通过的验证码标记为已用（一次性）。
+func (s *Service) consumeSMSCode(phone, scene string, now time.Time) {
+	id := smsCodeID(phone, scene)
+	_, _, _ = s.codes.Mutate(id, func(v *smsCode) error {
+		v.UsedAt = now
+		v.CodeHash = ""
+		return nil
+	})
+}
+
+// requestPasswordReset 申领验证码。恒 200（账号存在性不可探测）。
+func (s *Service) requestPasswordReset(w http.ResponseWriter, r *http.Request) {
+	phone, ok := decodePhoneRequest(w, r)
+	if !ok {
+		return
+	}
+	code, retryAfter, err := s.issueSMSCode(phone, resetScene, nowForReset())
+	if err != nil {
+		shared.Fail(w, r, http.StatusInternalServerError, "验证码发送失败，请稍后重试")
+		return
+	}
+
+	// 只有账号存在才真正投递（不向未注册号码发短信），但响应与记录对所有号码一致。
+	if retryAfter <= 0 && s.findByPhone(phone) != nil {
+		dispatchSMSCode(phone, code, resetScene)
+	}
+	shared.OK(w, r, smsIssueResponse(retryAfter, nil))
 }
 
 // resetCooldown 计算还需等待多久才能重发；0 表示可以发。
@@ -195,36 +319,20 @@ func (s *Service) confirmPasswordReset(w http.ResponseWriter, r *http.Request) {
 	code := strings.TrimSpace(in.Code)
 	if len(phone) < 11 || len(code) != 6 {
 		// 与「验证码错误」同文案：格式错误也不透露账号信息。
-		shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
+		rejectSMSCode(w, r)
 		return
 	}
 	now := nowForReset()
-	id := smsCodeID(phone, resetScene)
-
-	rec, ok := s.codes.Get(id)
-	if !ok || rec.CodeHash == "" || !rec.UsedAt.IsZero() || now.After(rec.ExpiresAt) ||
-		rec.Attempts >= shared.SMSMaxAttempts() {
-		shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
-		return
-	}
-	if subtle.ConstantTimeCompare([]byte(smsCodeHash(id, code)), []byte(rec.CodeHash)) != 1 {
-		// 失败计数：达上限即作废本条码，挡住 6 位码枚举。
-		_, _, _ = s.codes.Mutate(id, func(v *smsCode) error {
-			v.Attempts++
-			if v.Attempts >= shared.SMSMaxAttempts() {
-				v.CodeHash = ""
-				v.ExpiresAt = now
-			}
-			return nil
-		})
-		shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
+	if !s.smsCodeValid(phone, resetScene, code, now) {
+		s.failSMSCode(phone, resetScene, now)
+		rejectSMSCode(w, r)
 		return
 	}
 
 	// 验证码正确但账号不存在：同样返回 401（不暴露「这个号有没有注册」）。
 	target := s.findByPhone(phone)
 	if target == nil {
-		shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
+		rejectSMSCode(w, r)
 		return
 	}
 
@@ -262,11 +370,7 @@ func (s *Service) confirmPasswordReset(w http.ResponseWriter, r *http.Request) {
 	// v3.14：重置口令同样吊销全部会话（用户此刻最可能正在处置被盗号）。
 	s.revokeAllSessions(r.Context(), updated.ID, "password_reset")
 	// 标记验证码已用（一次性）。
-	_, _, _ = s.codes.Mutate(id, func(v *smsCode) error {
-		v.UsedAt = now
-		v.CodeHash = ""
-		return nil
-	})
+	s.consumeSMSCode(phone, resetScene, now)
 	// 重置成功即清零登录守卫：这是「被恶意锁定的合法用户」的正规恢复通道。
 	s.loginCleared(phone)
 

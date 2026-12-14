@@ -41,6 +41,11 @@ type Service struct {
 	// v3.60 应急冻结：24h 窗口内的冻结次数记录（防滥用，见 emergency.go）。
 	freezeMu  sync.Mutex
 	freezeLog map[string][]time.Time
+	// v3.70 自救通道的口令错误限次：账号本身已处于锁定/冻结等非正常状态，
+	// 登录守卫的计数对它没有约束力，这里按手机号另记一张进程内滑窗
+	// （见 loginguard.go failRescuePassword）。
+	rescueFailMu sync.Mutex
+	rescueFails  map[string][]time.Time
 	// v3.64 新设备冷却：设备首见登记（见 devicetrust.go）。
 	devTrust shared.Storer[deviceTrust]
 }
@@ -61,6 +66,7 @@ func New() *Service {
 		waCreds:      shared.NewTable[shared.WebAuthnCred]("webauthn_creds"),
 		waChallenges: make(map[string]waChallenge),
 		freezeLog:    make(map[string][]time.Time),
+		rescueFails:  make(map[string][]time.Time),
 		devTrust:     shared.NewTable[deviceTrust]("device_trust"),
 	}
 	s.seed()
@@ -329,9 +335,7 @@ func (s *Service) login(w http.ResponseWriter, r *http.Request) {
 	// 锁定期内即便密码正确也拒绝：否则「锁定」可被一次正确口令绕过，
 	// 而撞库字典里本来就可能包含正确口令。这里仍跑一次等时占位，
 	// 让「已锁定」的响应不比正常校验更快（否则又是一个枚举信号）。
-	if wait := s.loginLockedFor(phone); wait > 0 {
-		shared.VerifyPassword(in.Password, "", "")
-		lockResponse(w, r, wait)
+	if s.rejectIfLocked(w, r, phone, in.Password) {
 		return
 	}
 
@@ -430,6 +434,12 @@ func (s *Service) login(w http.ResponseWriter, r *http.Request) {
 // failLogin 记账并给出响应：达到阈值的那一次直接回 429（真实用户需要知道号被锁了，
 // 只回 401 会让他反复重试到彻底莫名其妙），未达阈值回 401 不泄露剩余次数。
 func (s *Service) failLogin(w http.ResponseWriter, r *http.Request, phone, ipMask string) {
+	s.failLoginMsg(w, r, phone, ipMask, "手机号或密码错误")
+}
+
+// failLoginMsg 同 failLogin，但使用调用方自己的未通过文案（口令类自救通道
+// 统一说「手机号或口令不正确」）；计账、锁定与告警完全共用。
+func (s *Service) failLoginMsg(w http.ResponseWriter, r *http.Request, phone, ipMask, msg string) {
 	pol := loginGuardPolicy()
 	wait, justLocked := s.loginFail(phone, ipMask)
 	if justLocked {
@@ -441,7 +451,7 @@ func (s *Service) failLogin(w http.ResponseWriter, r *http.Request, phone, ipMas
 		lockResponse(w, r, wait)
 		return
 	}
-	shared.Fail(w, r, http.StatusUnauthorized, "手机号或密码错误")
+	shared.Fail(w, r, http.StatusUnauthorized, msg)
 }
 
 // loginGuardStatus 供管理端查看当前锁定情况（admin-svc 转发，外部不可直达）。
@@ -646,7 +656,7 @@ func (s *Service) get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) setBan(w http.ResponseWriter, r *http.Request, banned bool) {
-	if err := requireAdmin(r); err != nil && !shared.IsInternal(r) {
+	if err := requireAdmin(r); err != nil {
 		shared.Fail(w, r, http.StatusForbidden, "需要管理员权限")
 		return
 	}

@@ -442,7 +442,6 @@ export default function Account() {
   const [exportPass, setExportPass] = useState('')
   const [exportStepUp, setExportStepUp] = useState('')
   const [stepUpCode, setStepUpCode] = useState('')
-  const [decrypted, setDecrypted] = useState<Record<string, unknown> | null>(null)
 
   async function exportData() {
     setBusy('export')
@@ -488,7 +487,6 @@ export default function Account() {
           // 文件仍可用口令在外部工具解开，这里明确提示而不是静默。
           toast('已导出加密副本', '本地未能自动解密：请核对口令；WebView 明文环境（非 localhost）不支持 WebCrypto', 'error')
         } else {
-          setDecrypted(plain)
           toast('已导出口令保护副本', '已用你的口令加密，并在本地验证口令正确')
         }
         setExported({
@@ -501,7 +499,6 @@ export default function Account() {
       const blob = new Blob([JSON.stringify(pack, null, 2)], { type: 'application/json;charset=utf-8' })
       downloadBlob(blob, `live-platform-data-${stamp}-${day}.json`)
 
-      setDecrypted(null)
       setExported({
         at: pack.generated_at, digest: pack.integrity?.digest || '',
         counts: pack.counts || {}, remaining: ticket.remaining, dailyLimit: ticket.daily_limit,

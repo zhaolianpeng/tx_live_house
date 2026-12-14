@@ -2,11 +2,9 @@ package user
 
 import (
 	"context"
-	"crypto/subtle"
 	"fmt"
 	"log"
 	"net/http"
-	"strings"
 	"time"
 
 	"liveplatform/internal/shared"
@@ -56,22 +54,9 @@ const (
 func (s *Service) freezeTooFrequent(phone string, now time.Time) bool {
 	s.freezeMu.Lock()
 	defer s.freezeMu.Unlock()
-	times := s.freezeLog[phone][:0]
-	n := 0
-	for _, t := range s.freezeLog[phone] {
-		if now.Sub(t) < emergencyFreezeWindow {
-			times = append(times, t)
-			n++
-		}
-	}
 	// v3.68：窗口内的记录全部过期即回收 key——此前 key 永不删除，冻结过
 	// 的每个手机号永久占一行（量小但同样是只增不减的登记表）。
-	if len(times) == 0 {
-		delete(s.freezeLog, phone)
-	} else {
-		s.freezeLog[phone] = times
-	}
-	return n >= emergencyFreezeLimit
+	return recentEvents(s.freezeLog, phone, now, emergencyFreezeWindow) >= emergencyFreezeLimit
 }
 
 func (s *Service) recordFreeze(phone string, now time.Time) {
@@ -109,23 +94,19 @@ func (s *Service) verifyPhonePassword(phone, password string) (*shared.User, boo
 
 // emergencyFreeze 一键熔断：手机号 + 口令，立即冻结账号并作废全部登录态。
 func (s *Service) emergencyFreeze(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Phone    string `json:"phone"`
-		Password string `json:"password"`
-	}
-	if err := shared.Decode(r, &in); err != nil {
-		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+	phone, password, ok := decodePhonePasswordRequest(w, r)
+	if !ok {
 		return
 	}
-	phone := strings.TrimSpace(in.Phone)
-	if len(phone) < 11 {
-		shared.Fail(w, r, http.StatusBadRequest, "手机号格式不符合要求")
+	// v3.70：冻结与登录共用登录守卫——此前这里的口令错误不计次，等于给
+	// 撞库多开了一个不受锁定约束的入口。
+	if s.rejectIfLocked(w, r, phone, password) {
 		return
 	}
 	now := time.Now()
-	target, ok := s.verifyPhonePassword(phone, in.Password)
+	target, ok := s.verifyPhonePassword(phone, password)
 	if !ok {
-		shared.Fail(w, r, http.StatusUnauthorized, "手机号或口令不正确")
+		s.failLoginMsg(w, r, phone, clientIPMask(r), "手机号或口令不正确")
 		return
 	}
 	switch target.Status {
@@ -145,13 +126,18 @@ func (s *Service) emergencyFreeze(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated, _, err := s.users.Mutate(target.ID, func(v *shared.User) error {
+	// Mutate 内复核：上面的状态判断基于锁外快照，并发下账号可能刚被封禁或
+	// 进入注销流程——冻结不能把管理员处置或注销状态覆盖掉。
+	updated, mutOK, err := s.users.Mutate(target.ID, func(v *shared.User) error {
+		if v.Status != "active" {
+			return shared.ErrBadRequest
+		}
 		v.Status = "frozen"
 		v.TokenVer++ // 冻结即吊销：全部旧 token 立即作废（双保险：网关另有 status 拦截）
 		return nil
 	})
-	if err != nil {
-		shared.Fail(w, r, http.StatusInternalServerError, "冻结失败，请稍后重试")
+	if err != nil || !mutOK {
+		shared.Fail(w, r, http.StatusConflict, "账号状态已变更，应急冻结未执行，请刷新后重试")
 		return
 	}
 	pushStatusToGateway(r.Context(), updated.ID, updated.TokenVer, "frozen")
@@ -177,23 +163,19 @@ func (s *Service) emergencyFreeze(w http.ResponseWriter, r *http.Request) {
 // 未冻结时诚实告知且不投递（发给「没被冻结的自己」的解冻码只会变成
 // 一条可以拿去误用的短信——与 v3.52 未锁定不投递同一立场）。
 func (s *Service) requestEmergencyUnfreeze(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Phone    string `json:"phone"`
-		Password string `json:"password"`
-	}
-	if err := shared.Decode(r, &in); err != nil {
-		shared.Fail(w, r, http.StatusBadRequest, err.Error())
-		return
-	}
-	phone := strings.TrimSpace(in.Phone)
-	if len(phone) < 11 {
-		shared.Fail(w, r, http.StatusBadRequest, "手机号格式不符合要求")
-		return
-	}
-	now := time.Now()
-	target, ok := s.verifyPhonePassword(phone, in.Password)
+	phone, password, ok := decodePhonePasswordRequest(w, r)
 	if !ok {
-		shared.Fail(w, r, http.StatusUnauthorized, "手机号或口令不正确")
+		return
+	}
+	// v3.70：口令错误按手机号限次，且限次先于口令校验（账号处于冻结态，
+	// 登录守卫管不到这里）。
+	if wait, limited := s.rescueThrottled(phone); limited {
+		rejectRescueThrottled(w, r, password, wait)
+		return
+	}
+	target, ok := s.verifyPhonePassword(phone, password)
+	if !ok {
+		s.failRescuePassword(w, r, phone)
 		return
 	}
 	if target.Status != "frozen" {
@@ -202,102 +184,44 @@ func (s *Service) requestEmergencyUnfreeze(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	ttl := shared.SMSCodeTTL()
-	cooldown := shared.SMSResendCooldown()
-	daily := shared.SMSDailyLimit()
-	var retryAfter time.Duration
-	id := smsCodeID(phone, emergencyUnfreezeScene)
-	apply := func(v *smsCode) error {
-		retryAfter = resetCooldown(v, now, cooldown, daily)
-		if retryAfter > 0 {
-			return nil
-		}
-		code := newSMSCode()
-		applyNewCode(v, phone, code, now, ttl, emergencyUnfreezeScene)
-		dispatchEmergencyCode(s, phone, code)
-		return nil
-	}
-	s.sweepStaleCodes(now) // v3.69：匿名可达的写入点，顺手触发惰性清扫
-	if _, ok, err := s.codes.Mutate(id, apply); err != nil {
+	code, retryAfter, err := s.issueSMSCode(phone, emergencyUnfreezeScene, time.Now())
+	if err != nil {
 		shared.Fail(w, r, http.StatusInternalServerError, "验证码发送失败，请稍后重试")
 		return
-	} else if !ok {
-		s.codes.Create(smsCode{ID: id, Scene: emergencyUnfreezeScene})
-		if _, ok2, err2 := s.codes.Mutate(id, apply); err2 != nil || !ok2 {
-			retryAfter = cooldown
-		}
 	}
-	out := map[string]any{"sent": true, "frozen": true, "ttl_seconds": int(ttl.Seconds())}
-	if retryAfter > 0 {
-		out["retry_after"] = int(retryAfter.Seconds()) + 1
+	if retryAfter <= 0 {
+		dispatchSMSCode(phone, code, emergencyUnfreezeScene)
 	}
-	shared.OK(w, r, out)
-}
-
-// dispatchEmergencyCode 异步投递解冻验证码（与既有 scene 同一发送骨架）。
-func dispatchEmergencyCode(s *Service, phone, code string) {
-	smsDispatch(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), shared.SMSTimeout()+2*time.Second)
-		defer cancel()
-		if err := smsSend(ctx, phone, code, emergencyUnfreezeScene); err != nil {
-			log.Printf("[user] sms send failed phone=%s scene=%s: %v",
-				shared.MaskPhone(phone), emergencyUnfreezeScene, err)
-		}
-	})
+	shared.OK(w, r, smsIssueResponse(retryAfter, map[string]any{"frozen": true}))
 }
 
 // confirmEmergencyUnfreeze 解冻第二步：手机号 + 口令 + 验证码三因子。
 func (s *Service) confirmEmergencyUnfreeze(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Phone    string `json:"phone"`
-		Password string `json:"password"`
-		Code     string `json:"code"`
-	}
-	if err := shared.Decode(r, &in); err != nil {
-		shared.Fail(w, r, http.StatusBadRequest, err.Error())
+	in, ok := decodeSMSConfirmRequest(w, r)
+	if !ok {
 		return
 	}
-	phone := strings.TrimSpace(in.Phone)
-	code := strings.TrimSpace(in.Code)
 	now := time.Now()
-	id := smsCodeID(phone, emergencyUnfreezeScene)
-
-	rec, hasCode := s.codes.Get(id)
-	if !hasCode || rec.CodeHash == "" || !rec.UsedAt.IsZero() || now.After(rec.ExpiresAt) ||
-		rec.Attempts >= shared.SMSMaxAttempts() ||
-		subtle.ConstantTimeCompare([]byte(smsCodeHash(id, code)), []byte(rec.CodeHash)) != 1 {
-		shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
+	if !s.smsCodeValid(in.Phone, emergencyUnfreezeScene, in.Code, now) {
+		// v3.70：错码同样消耗尝试次数——此前解冻与解锁的确认步骤不计次，
+		// 与「单码 5 次机会」的声明及另外三个场景相矛盾。
+		s.failSMSCode(in.Phone, emergencyUnfreezeScene, now)
+		rejectSMSCode(w, r)
 		return
 	}
-	target := s.findByPhone(phone)
+	target, good := s.verifyPhonePassword(in.Phone, in.Password)
 	if target == nil {
-		shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
+		rejectSMSCode(w, r)
 		return
-	}
-	good, unsealErr := verifyStored(target.ID, target.Salt, target.PasswordHash, in.Password)
-	if unsealErr != nil {
-		logUnsealFailure(target.ID, unsealErr)
 	}
 	if !good {
 		// 口令错同样消耗验证码尝试次数（三因子缺一不可，不给拆分爆破留通道）。
-		_, _, _ = s.codes.Mutate(id, func(v *smsCode) error {
-			v.Attempts++
-			if v.Attempts >= shared.SMSMaxAttempts() {
-				v.CodeHash = ""
-				v.ExpiresAt = now
-			}
-			return nil
-		})
-		shared.Fail(w, r, http.StatusUnauthorized, "验证码无效或已过期，请重新获取")
+		s.failSMSCode(in.Phone, emergencyUnfreezeScene, now)
+		rejectSMSCode(w, r)
 		return
 	}
 
-	// 标记验证码已用（一次性）。
-	_, _, _ = s.codes.Mutate(id, func(v *smsCode) error {
-		v.UsedAt = now
-		v.CodeHash = ""
-		return nil
-	})
+	s.consumeSMSCode(in.Phone, emergencyUnfreezeScene, now)
 
 	if target.Status != "frozen" {
 		// 冻结已解除（或状态另变）：幂等成功，不重复审计。
@@ -306,13 +230,22 @@ func (s *Service) confirmEmergencyUnfreeze(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	updated, _, err := s.users.Mutate(target.ID, func(v *shared.User) error {
+	updated, mutOK, err := s.users.Mutate(target.ID, func(v *shared.User) error {
+		if v.Status != "frozen" {
+			return shared.ErrBadRequest
+		}
 		v.Status = "active"
 		v.TokenVer++ // 冻结期间可能签发的任何凭证一并作废（纵深）
 		return nil
 	})
-	if err != nil {
-		shared.Fail(w, r, http.StatusInternalServerError, "解冻失败，请稍后重试")
+	if err != nil || !mutOK {
+		// 并发下已被解冻（或状态另变）：与上面的幂等分支同一口径，不重复审计。
+		if cur, ok := s.users.Get(target.ID); !ok || cur.Status == "frozen" {
+			shared.Fail(w, r, http.StatusInternalServerError, "解冻失败，请稍后重试")
+			return
+		}
+		shared.OK(w, r, map[string]any{"unfrozen": false, "frozen": false,
+			"message": "账号当前未处于应急冻结状态"})
 		return
 	}
 	pushStatusToGateway(r.Context(), updated.ID, updated.TokenVer, "active")
@@ -330,7 +263,7 @@ func (s *Service) confirmEmergencyUnfreeze(w http.ResponseWriter, r *http.Reques
 		"title":   "账号已解除应急冻结",
 		"body":    "账号已通过三因子验证解除应急冻结，全部旧登录态保持作废，请重新登录。若这次冻结不是你的操作，说明确实有人尝试过接管账号——请立即修改密码。",
 	}, nil)
-	log.Printf("[user] emergency unfreeze uid=%s", shared.MaskPhone(phone))
+	log.Printf("[user] emergency unfreeze uid=%s", shared.MaskPhone(in.Phone))
 	shared.OK(w, r, map[string]any{"unfrozen": true, "message": "应急冻结已解除，请重新登录"})
 }
 
