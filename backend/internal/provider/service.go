@@ -74,7 +74,6 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/providers", s.apply)
 	mux.HandleFunc("GET /api/v1/providers/{id}", s.get)
 	mux.HandleFunc("POST /api/v1/providers/{id}/review", s.review)
-	mux.HandleFunc("POST /api/v1/providers/{id}/online", s.setOnline)
 	mux.HandleFunc("POST /api/v1/reviews", s.createReview)
 	mux.HandleFunc("GET /api/v1/reviews", s.listReviews)
 	mux.HandleFunc("GET /api/v1/reviews/mine", s.myReviews)
@@ -196,9 +195,7 @@ func (s *Service) internalGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) review(w http.ResponseWriter, r *http.Request) {
-	_, role, _ := shared.Identity(r)
-	if role != "admin" && !shared.IsInternal(r) {
-		shared.Fail(w, r, http.StatusForbidden, "需要管理员权限")
+	if !shared.RequireAdmin(w, r) {
 		return
 	}
 	var in struct {
@@ -236,28 +233,6 @@ func (s *Service) review(w http.ResponseWriter, r *http.Request) {
 			"user_id": p.UserID, "title": "资质审核已通过",
 			"body": "你的服务者资质已通过审核，请重新登录以进入主播端工作台并主动开播。",
 		}, nil)
-	}
-	shared.OK(w, r, p)
-}
-
-func (s *Service) setOnline(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Online bool `json:"online"`
-	}
-	if err := shared.Decode(r, &in); err != nil {
-		shared.Fail(w, r, http.StatusBadRequest, err.Error())
-		return
-	}
-	p, ok, _ := s.providers.Mutate(r.PathValue("id"), func(v *shared.Provider) error {
-		if in.Online && v.ReviewStatus != "approved" {
-			return shared.ErrBadRequest
-		}
-		v.Online = in.Online
-		return nil
-	})
-	if !ok {
-		shared.Fail(w, r, http.StatusNotFound, "服务者不存在")
-		return
 	}
 	shared.OK(w, r, p)
 }

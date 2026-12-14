@@ -129,9 +129,7 @@ func (s *Service) myReviews(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) pendingReviews(w http.ResponseWriter, r *http.Request) {
-	_, role, _ := shared.Identity(r)
-	if role != "admin" && !shared.IsInternal(r) {
-		shared.Fail(w, r, http.StatusForbidden, "需要管理员权限")
+	if !shared.RequireAdmin(w, r) {
 		return
 	}
 	items := s.reviews.Find(func(v shared.Review) bool { return v.State == "pending" })
@@ -141,11 +139,10 @@ func (s *Service) pendingReviews(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) moderateReview(w http.ResponseWriter, r *http.Request) {
-	actor, role, _ := shared.Identity(r)
-	if role != "admin" && !shared.IsInternal(r) {
-		shared.Fail(w, r, http.StatusForbidden, "需要管理员权限")
+	if !shared.RequireAdmin(w, r) {
 		return
 	}
+	actor, _, _ := shared.Identity(r)
 	var in struct {
 		Decision string `json:"decision"`
 		Reason   string `json:"reason"`

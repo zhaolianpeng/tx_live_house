@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"sync"
@@ -161,8 +162,8 @@ func (s *Service) createOrder(w http.ResponseWriter, r *http.Request) {
 		shared.Fail(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
-	if in.AmountFen <= 0 || in.AmountFen > 50000 {
-		shared.Fail(w, r, http.StatusBadRequest, "订单金额超出允许范围（单次上限 50000 分）")
+	if in.AmountFen <= 0 || in.AmountFen > shared.MaxSingleSpendFen {
+		shared.Fail(w, r, http.StatusBadRequest, fmt.Sprintf("订单金额超出允许范围（单次上限 %d 分）", shared.MaxSingleSpendFen))
 		return
 	}
 	discount := 0
@@ -277,7 +278,7 @@ func (s *Service) pay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if role != "admin" && o.UserID != uid {
-		shared.Fail(w, r, http.StatusBadRequest, "订单不属于当前账号")
+		shared.Fail(w, r, http.StatusForbidden, "无权为该订单付款")
 		return
 	}
 	paid, status, msg := s.markPaid(r.Context(), o.ID, "mock:"+in.Channel, uid,
@@ -360,14 +361,14 @@ func (s *Service) refund(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 退款直接动钱：只允许下单本人、管理员或内网服务发起，不能让任意登录用户退别人的单。
-	uid, role, _ := shared.Identity(r)
-	if !shared.IsInternal(r) && role != "admin" && existing.UserID != uid {
+	uid, _, _ := shared.Identity(r)
+	if !shared.IsAdmin(r) && existing.UserID != uid {
 		shared.Fail(w, r, http.StatusForbidden, "无权对该订单发起退款")
 		return
 	}
 	// v3.45 step-up：本人经网关发起的退款要求第二因子新鲜度票据
 	//（管理员 / 内网服务有自己的鉴权与审计路径，不受本闸门约束）。
-	if !shared.IsInternal(r) && role != "admin" && !requireMoneyStepUp(r, uid) {
+	if !shared.IsAdmin(r) && !requireMoneyStepUp(r, uid) {
 		stepUpForbidden(w, r)
 		return
 	}
@@ -426,8 +427,8 @@ func (s *Service) getOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 订单含金额、交易号与分账主体，只对下单本人与管理员开放。
-	uid, role, _ := shared.Identity(r)
-	if role != "admin" && !shared.IsInternal(r) && o.UserID != uid {
+	uid, _, _ := shared.Identity(r)
+	if !shared.IsAdmin(r) && o.UserID != uid {
 		shared.Fail(w, r, http.StatusForbidden, "无权查看该订单")
 		return
 	}
@@ -457,10 +458,10 @@ func (s *Service) bills(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) payouts(w http.ResponseWriter, r *http.Request) {
-	uid, role, _ := shared.Identity(r)
+	uid, _, _ := shared.Identity(r)
 	items := s.ledger.Find(func(e shared.LedgerEntry) bool { return e.Direction == "payout" })
 	// 分账明细含金额与收款主体，非管理员只能看到与自己订单相关的部分。
-	if role != "admin" && !shared.IsInternal(r) {
+	if !shared.IsAdmin(r) {
 		mine := make(map[string]bool)
 		for _, o := range s.orders.Find(func(o shared.Order) bool { return o.UserID == uid }) {
 			mine[o.ID] = true

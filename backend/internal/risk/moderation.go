@@ -159,8 +159,7 @@ func (s *Service) appendShadowHit(w http.ResponseWriter, r *http.Request) {
 
 // moderationShadow 是管理端看到的跨服务 shadow 命中聚合。
 func (s *Service) moderationShadow(w http.ResponseWriter, r *http.Request) {
-	if _, role, _ := shared.Identity(r); role != "admin" && !shared.IsInternal(r) {
-		shared.Fail(w, r, http.StatusForbidden, "需要管理员权限")
+	if !shared.RequireAdmin(w, r) {
 		return
 	}
 	agg := s.shadow

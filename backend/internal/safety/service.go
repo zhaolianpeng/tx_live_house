@@ -210,11 +210,11 @@ func (s *Service) report(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) listCases(w http.ResponseWriter, r *http.Request) {
-	uid, role, _ := shared.Identity(r)
+	uid, _, _ := shared.Identity(r)
 	items := s.cases.List()
 	// v3.48：工单默认按本人视角收口——非管理员只能看自己发起的举报，
 	// 「默认全量、scope=mine 才收窄」的旧写法在管理端鉴权疏漏时等于全量泄露。
-	if role != "admin" && !shared.IsInternal(r) {
+	if !shared.IsAdmin(r) {
 		mine := make([]shared.SafetyCase, 0)
 		for _, c := range items {
 			if c.ReporterID == uid {
@@ -227,9 +227,7 @@ func (s *Service) listCases(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) decide(w http.ResponseWriter, r *http.Request) {
-	_, role, _ := shared.Identity(r)
-	if role != "admin" && !shared.IsInternal(r) {
-		shared.Fail(w, r, http.StatusForbidden, "需要管理员权限")
+	if !shared.RequireAdmin(w, r) {
 		return
 	}
 	var in struct {
@@ -282,11 +280,10 @@ func (s *Service) decide(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 func (s *Service) listEvidence(w http.ResponseWriter, r *http.Request) {
-	uid, role, _ := shared.Identity(r)
-	if role != "admin" && !shared.IsInternal(r) {
-		shared.Fail(w, r, http.StatusForbidden, "证据调阅需要管理员权限")
+	if !shared.RequireAdmin(w, r) {
 		return
 	}
+	uid, _, _ := shared.Identity(r)
 	caseID := strings.TrimSpace(r.URL.Query().Get("case_id"))
 	if caseID == "" {
 		shared.Fail(w, r, http.StatusBadRequest, "证据调阅必须指定工单（case_id）——不支持全量倒出")
@@ -312,7 +309,14 @@ func (s *Service) listEvidence(w http.ResponseWriter, r *http.Request) {
 	shared.OK(w, r, map[string]any{"items": items, "total": len(items), "reason": reason})
 }
 
+// listTasks 列出抽检任务（会话 id、用户 id、服务者 id）。这是运营数据而非
+// 用户数据：v3.71 前它没有任何身份判断，而网关对 /api/v1/safety/tasks 的读
+// 请求不设角色规则——任意登录用户都能拉到全量会话与用户的对应关系。
+// 真实读方只有管理端看板（admin-svc 带内部令牌聚合）。
 func (s *Service) listTasks(w http.ResponseWriter, r *http.Request) {
+	if !shared.RequireAdmin(w, r) {
+		return
+	}
 	items := s.tasks.List()
 	shared.OK(w, r, map[string]any{"items": items, "total": len(items), "default_mode": "full_scan"})
 }

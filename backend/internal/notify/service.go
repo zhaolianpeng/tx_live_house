@@ -94,13 +94,20 @@ func (s *Service) listAll(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) listMine(w http.ResponseWriter, r *http.Request) {
 	uid, role, _ := shared.Identity(r)
+	// v3.71：站内信必须带身份才能读。网关本来就不放行匿名访问这条路由，
+	// 但处理函数自己曾对「无身份」返回全量通知——服务端口被旁路时即全量泄露。
+	// 与同包的 clearRead / deleteOne 保持同一口径：无身份一律 401。
+	if uid == "" && !shared.IsInternal(r) {
+		shared.Fail(w, r, http.StatusUnauthorized, "请先登录")
+		return
+	}
 	// v3.53 保存期限治理：本人读取路径惰性清理已读超期通知。
-	// 管理员视角是运营视图（可见全量），不触发清理；匿名视图同理。
+	// 管理员视角是运营视图（可见全量），不触发清理。
 	if uid != "" && role != "admin" {
 		s.pruneReadNotifications(uid)
 	}
 	items := s.items.Find(func(n shared.Notification) bool {
-		return role == "admin" || n.UserID == uid || uid == ""
+		return role == "admin" || n.UserID == uid
 	})
 	shared.OK(w, r, map[string]any{
 		"items": items, "total": len(items),
@@ -109,7 +116,16 @@ func (s *Service) listMine(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// markRead 把站内信标记为已读。v3.71 前它不验身份也不验归属——按 ID 提交
+// 即可把任何人的通知标成已读（未读角标随之消失，等于替别人「看过」安全告警）。
+// 现在与 deleteOne 同一口径：必须登录，且只作用于本人的通知；不属于本人的
+// ID 静默跳过，不区分「不存在」——不给枚举他人通知 ID 的通道。
 func (s *Service) markRead(w http.ResponseWriter, r *http.Request) {
+	uid, _, _ := shared.Identity(r)
+	if uid == "" {
+		shared.Fail(w, r, http.StatusUnauthorized, "请先登录")
+		return
+	}
 	var in struct {
 		ID  string   `json:"id"`
 		IDs []string `json:"ids"`
@@ -124,10 +140,14 @@ func (s *Service) markRead(w http.ResponseWriter, r *http.Request) {
 	}
 	count := 0
 	for _, id := range ids {
-		if _, ok, _ := s.items.Mutate(id, func(v *shared.Notification) error {
+		// Mutate 在回调返回错误时 ok 仍为 true（只是不落盘），必须同时看 err。
+		if _, ok, err := s.items.Mutate(id, func(v *shared.Notification) error {
+			if v.UserID != uid {
+				return shared.ErrBadRequest
+			}
 			v.Read = true
 			return nil
-		}); ok {
+		}); ok && err == nil {
 			count++
 		}
 	}

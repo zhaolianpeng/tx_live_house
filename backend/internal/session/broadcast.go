@@ -280,7 +280,7 @@ func (s *Service) createInvitation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	amountFen := minutes * b.RatePerMinFen
-	if amountFen <= 0 || amountFen > 50000 {
+	if amountFen <= 0 || amountFen > shared.MaxSingleSpendFen {
 		shared.Fail(w, r, http.StatusBadRequest, "邀请金额超出单次消费保护上限")
 		return
 	}

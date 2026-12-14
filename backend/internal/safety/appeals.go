@@ -175,11 +175,10 @@ func mustParseTime(s string) time.Time {
 }
 
 func (s *Service) decideAppeal(w http.ResponseWriter, r *http.Request) {
-	actor, role, _ := shared.Identity(r)
-	if role != "admin" && !shared.IsInternal(r) {
-		shared.Fail(w, r, http.StatusForbidden, "申诉复核需要管理员权限")
+	if !shared.RequireAdmin(w, r) {
 		return
 	}
+	actor, role, _ := shared.Identity(r)
 	var in struct {
 		Decision string `json:"decision"`
 		Note     string `json:"note"`

@@ -78,9 +78,7 @@ func (s *Service) anchorNow(ctx context.Context) (shared.AuditAnchor, error) {
 // anchorHandler 手动锚定（管理员；定时器之外的即时核查入口）。锚定动作本身
 // 也写审计链——「谁在什么时候锚定过」同样可追责。
 func (s *Service) anchorHandler(w http.ResponseWriter, r *http.Request) {
-	_, role, _ := shared.Identity(r)
-	if role != "admin" {
-		shared.Fail(w, r, http.StatusForbidden, "需要管理员权限")
+	if !shared.RequireAdmin(w, r) {
 		return
 	}
 	a, err := s.anchorNow(r.Context())
@@ -97,9 +95,7 @@ func (s *Service) anchorHandler(w http.ResponseWriter, r *http.Request) {
 // 三种结论：match（锚点与链一致，链头 seq 可能已前进）、mismatch（疑似
 // 重写/截断）、no_anchor（尚无锚点——冷启动或 notify 不可达期，显式告知）。
 func (s *Service) anchorVerify(w http.ResponseWriter, r *http.Request) {
-	_, role, _ := shared.Identity(r)
-	if role != "admin" {
-		shared.Fail(w, r, http.StatusForbidden, "需要管理员权限")
+	if !shared.RequireAdmin(w, r) {
 		return
 	}
 	var out struct {

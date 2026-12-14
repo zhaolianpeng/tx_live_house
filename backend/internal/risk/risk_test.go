@@ -27,7 +27,7 @@ func decodeEnvelope(t *testing.T, rec *httptest.ResponseRecorder) map[string]any
 func verifyChain(t *testing.T, s *Service) map[string]any {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	s.verifyAudit(rec, httptest.NewRequest(http.MethodGet, "/api/v1/risk/audit-verify", nil))
+	s.verifyAudit(rec, riskAdminReq(http.MethodGet, "/api/v1/risk/audit-verify"))
 	return decodeEnvelope(t, rec)
 }
 

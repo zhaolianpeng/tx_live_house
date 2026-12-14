@@ -37,14 +37,13 @@ func TestNotificationReadRetention(t *testing.T) {
 	putNotification(t, s, "usr_other", "他人通知（不动）",
 		time.Now().AddDate(0, 0, -readRetentionDays()-5).Format(time.RFC3339), true)
 
-	code, data := callNotify(t, mux, "GET", "/api/v1/notifications", "", false)
-	_ = code
-	// callNotify 不带身份头（匿名视图，网关层负责拦截）：不触发清理。
-	if _, ok := data["retention_days"]; !ok {
-		t.Fatalf("响应应带 retention_days 口径：%v", data)
+	// v3.71：站内信不再有匿名视图——无身份读取直接 401，自然也不会触发清理。
+	code, _ := callNotify(t, mux, "GET", "/api/v1/notifications", "", false)
+	if code != http.StatusUnauthorized {
+		t.Fatalf("匿名读取站内信应 401，实际 %d", code)
 	}
 	if n := len(s.items.List()); n != 4 {
-		t.Fatalf("匿名读取不应触发清理，应仍 4 条，实际 %d", n)
+		t.Fatalf("被拒绝的读取不应触发清理，应仍 4 条，实际 %d", n)
 	}
 
 	// 本人视角读取：已读超期被惰性清理，未读与新鲜已读保留。

@@ -46,6 +46,9 @@ RISK_BASE = os.environ.get("RISK_BASE", "http://127.0.0.1:18107")
 # 摘要加密状态同样只在内部端点（v3.11），冒烟直连 user-svc。
 USER_BASE = os.environ.get("USER_BASE", "http://127.0.0.1:18101")
 NOTIFY_BASE = os.environ.get("NOTIFY_BASE", "http://127.0.0.1:18108")
+# v3.71：管理端与信令服务的「服务内第二层闸门」只在绕过网关时才受考验，冒烟直连端口。
+ADMIN_BASE = os.environ.get("ADMIN_BASE", "http://127.0.0.1:18109")
+SIGNALING_BASE = os.environ.get("SIGNALING_BASE", "http://127.0.0.1:18104")
 INTERNAL_TOKEN = os.environ.get("INTERNAL_TOKEN", "liveplatform-internal-token")
 # v3.17：种子账号口令可由环境变量覆盖（user-svc 的 SEED_* 同名变量）。
 # 冒烟必须跟着变，否则一台「改过默认口令」的实例会被误判成"登录全挂"。
@@ -5521,6 +5524,117 @@ def main():
         v370_unlock.append(c)
     check("v3.70 解锁申领连续错口令达阈值后 429",
           v370_unlock[:5] == [401] * 5 and v370_unlock[5] == 429, f"codes={v370_unlock}")
+
+    # ---------------- v3.71 鉴权收口：管理端第二层闸门、风控评估、抽检任务、站内信、信令房间 ----------------
+    print("\n  -- v3.71 鉴权收口（服务内第二层闸门 + 归属校验） --")
+    v71_internal = {"X-Internal-Token": INTERNAL_TOKEN}
+
+    # 对照账号：与任何业务数据都无关联的普通用户，用来验证越权被拒。
+    v71_phone = "13920000076"
+    call("POST", "/api/v1/auth/register",
+         {"phone": v71_phone, "password": "Outsider@42Qm", "nickname": "越权对照"})
+    code, v71_login = call("POST", "/api/v1/auth/login",
+                           {"phone": v71_phone, "password": "Outsider@42Qm"})
+    v71_token = v71_login.get("data", {}).get("token", "")
+    v71_uid = v71_login.get("data", {}).get("user", {}).get("id", "")
+    check("v3.71 对照账号可登录", code == 200 and bool(v71_token) and bool(v71_uid), f"code={code}")
+
+    # ① 管理端：admin-svc 的 /api/v1/admin/* 由 shared.AdminOnly 整体包住。网关本就拦截，
+    #    这里直连服务端口绕过网关，验证第二层闸门确实存在。
+    c, _ = call_abs(ADMIN_BASE, "GET", "/api/v1/admin/redline", token=demo_token)
+    check("v3.71 绕过网关直连 admin-svc：普通用户被服务内闸门拒绝（403）", c == 403, f"code={c}")
+    c, _ = call_abs(ADMIN_BASE, "GET", "/api/v1/admin/redline", token=admin_token)
+    check("v3.71 绕过网关直连 admin-svc：管理员不受影响（200）", c == 200, f"code={c}")
+    c, _ = call("POST", "/api/v1/admin/ban", {"user_id": demo_uid, "reason": "越权尝试"}, demo_token)
+    check("v3.71 经网关以普通用户调用管理端封禁被拒（403）", c == 403, f"code={c}")
+
+    # ② 风控评估只接受服务间调用：此前任意登录用户可对任意 user_id 触发评估并写入风控事件。
+    c, v71_eval = call("POST", "/api/v1/risk/evaluate",
+                       {"user_id": demo_uid, "scene": "session.create", "amount_fen": 100}, demo_token)
+    check("v3.71 普通用户不能触发风控评估（403）", c == 403, f"code={c}")
+    c, v71_eval_direct = call_abs(RISK_BASE, "POST", "/api/v1/risk/evaluate",
+                                  {"user_id": demo_uid, "scene": "session.create", "amount_fen": 100},
+                                  demo_token)
+    check("v3.71 绕过网关直连 risk-svc：普通用户同样被拒（403）",
+          c == 403 and "仅限服务间调用" in str(v71_eval_direct.get("message", "")), f"code={c}")
+    c, v71_eval_internal = call_abs(RISK_BASE, "POST", "/api/v1/risk/evaluate",
+                                    {"user_id": demo_uid, "scene": "session.create", "amount_fen": 100},
+                                    extra_headers=v71_internal)
+    check("v3.71 服务间调用风控评估不被闸门拒绝",
+          "仅限服务间调用" not in str(v71_eval_internal.get("message", "")), f"code={c}")
+    c, _ = call("GET", "/api/v1/risk/audit-verify", token=demo_token)
+    check("v3.71 普通用户读取审计链校验结论被拒（403）", c == 403, f"code={c}")
+
+    # ③ 抽检任务列表：此前无任何身份判断，任意登录用户可拉到全量会话与用户的对应关系。
+    c, v71_tasks = call("GET", "/api/v1/safety/tasks", token=v71_token)
+    check("v3.71 普通用户读取抽检任务被拒（403）", c == 403, f"code={c}")
+    c, v71_tasks = call("GET", "/api/v1/safety/tasks", token=admin_token)
+    check("v3.71 管理员读取抽检任务不受影响", c == 200
+          and v71_tasks.get("data", {}).get("total", 0) >= 1, f"code={c}")
+
+    # ④ 站内信：读取须登录；「标已读」只作用于本人的通知。
+    c, _ = call_abs(NOTIFY_BASE, "GET", "/api/v1/notifications")
+    check("v3.71 绕过网关直连 notify-svc：无身份读取站内信被拒（401）", c == 401, f"code={c}")
+    _, v71_box = call("GET", "/api/v1/notifications", token=demo_token)
+    v71_unread = [n.get("id") for n in v71_box.get("data", {}).get("items", []) if not n.get("read")]
+    v71_target = (v71_unread or [n.get("id") for n in v71_box.get("data", {}).get("items", [])])
+    v71_target = v71_target[0] if v71_target else ""
+    if v71_target:
+        c, v71_marked = call("POST", "/api/v1/notifications/read", {"ids": [v71_target]}, v71_token)
+        check("v3.71 他人把自己的通知标已读不生效（updated=0）",
+              c == 200 and v71_marked.get("data", {}).get("updated") == 0, f"code={c}")
+        if v71_unread:
+            _, v71_after = call("GET", "/api/v1/notifications", token=demo_token)
+            still_unread = any(n.get("id") == v71_target and not n.get("read")
+                               for n in v71_after.get("data", {}).get("items", []))
+            check("v3.71 被他人尝试标已读的通知仍未读", still_unread)
+    else:
+        check("v3.71 站内信归属校验有待验证的通知", False, "demo 账号没有任何通知")
+
+    # ⑤ 信令房间读口：持房间令牌或为房间成员才可读。经内部端点建一个两端明确的房间。
+    c, v71_room = call_abs(SIGNALING_BASE, "POST", "/internal/rooms",
+                           {"session_id": "ses_v71_smoke", "members": [demo_uid, host_uid]},
+                           extra_headers=v71_internal)
+    v71_room_id = v71_room.get("data", {}).get("id", "")
+    check("v3.71 冒烟房间已创建", c == 201 and bool(v71_room_id), f"code={c}")
+    v71_reads = [f"/api/v1/rooms/{v71_room_id}/signals", f"/api/v1/rooms/{v71_room_id}/peers",
+                 f"/api/v1/rooms/{v71_room_id}", f"/api/v1/rooms/{v71_room_id}/ws-stats"]
+    v71_outsider = [call_abs(SIGNALING_BASE, "GET", p, token=v71_token) for p in v71_reads]
+    check("v3.71 非房间成员读取信令/成员/房间/长连统计一律 403",
+          all(c == 403 for c, _ in v71_outsider), f"codes={[c for c, _ in v71_outsider]}")
+    check("v3.71 非成员的拒绝响应不带房间成员",
+          all(host_uid not in json.dumps(d, ensure_ascii=False) for _, d in v71_outsider))
+    v71_anon = [call_abs(SIGNALING_BASE, "GET", p)[0] for p in v71_reads]
+    check("v3.71 绕过网关直连 signaling-svc：无身份读取房间信息被拒（401）",
+          v71_anon == [401] * 4, f"codes={v71_anon}")
+    c, v71_peers = call("GET", f"/api/v1/rooms/{v71_room_id}/peers", token=demo_token)
+    check("v3.71 房间成员读取成员在线状态不受影响",
+          c == 200 and any(p.get("user_id") == host_uid for p in v71_peers.get("data", {}).get("items", [])),
+          f"code={c}")
+    c, _ = call("GET", f"/api/v1/rooms/{v71_room_id}/signals", token=demo_token,
+                extra_headers={"X-Room-Token": "v71-wrong-token"})
+    check("v3.71 成员带错误房间令牌读取信令被拒（403）", c == 403, f"code={c}")
+    c, v71_tok_out = call("POST", f"/api/v1/rooms/{v71_room_id}/token", {}, v71_token)
+    check("v3.71 非成员申领房间令牌被拒且不返回令牌",
+          c == 403 and not v71_tok_out.get("data", {}).get("token"), f"code={c}")
+
+    # ⑥ 已下线与补覆盖的端点。
+    c, _ = call("POST", "/api/v1/providers/prv_001/online", {"online": True}, demo_token)
+    check("v3.71 任意用户切换他人在线状态的接口已下线", c in (404, 405), f"code={c}")
+    c, v71_ledger = call("GET", "/api/v1/coins/ledger", token=demo_token)
+    check("v3.71 本人金币流水可查", c == 200 and isinstance(v71_ledger.get("data", {}).get("items"), list),
+          f"code={c}")
+
+    # ⑦ 管理端封禁：此前没有任何调用与验证覆盖。
+    c, _ = call("POST", "/api/v1/admin/ban", {"user_id": v71_uid, "reason": "v3.71 冒烟封禁"}, admin_token)
+    check("v3.71 管理员可封禁账号", c == 200, f"code={c}")
+    c, _ = call("POST", "/api/v1/auth/login", {"phone": v71_phone, "password": "Outsider@42Qm"})
+    check("v3.71 被封禁账号无法登录（403）", c == 403, f"code={c}")
+    c, _ = call("POST", "/api/v1/admin/ban", {"user_id": v71_uid, "reason": "v3.71 冒烟解封", "unban": True},
+                admin_token)
+    check("v3.71 管理员可解除封禁", c == 200, f"code={c}")
+    c, _ = call("POST", "/api/v1/auth/login", {"phone": v71_phone, "password": "Outsider@42Qm"})
+    check("v3.71 解封后账号可重新登录", c == 200, f"code={c}")
 
     # ---------------- v2.6 收口：v2.2 动作之后审计链仍完整 ----------------
     code, chain_tail = call("GET", "/api/v1/risk/audit-verify", token=admin_token)

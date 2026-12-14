@@ -100,3 +100,45 @@ func Identity(r *http.Request) (uid, role, name string) {
 func IsInternal(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Internal-Token")), []byte(InternalToken())) == 1
 }
+
+// IsAdmin 判断请求是否具备管理端权限：管理员身份，或带内部令牌的服务间调用
+// （管理端 BFF 聚合各域数据走后者）。
+func IsAdmin(r *http.Request) bool {
+	_, role, _ := Identity(r)
+	return role == "admin" || IsInternal(r)
+}
+
+// RequireAdmin 是全仓管理端读写口的统一闸门（v3.71）。此前各服务各写一份
+// 「role != admin && !IsInternal」的判断，写漏一个就是一条越权——v3.70 查出的
+// 三条越权里有两条正是这么来的。新增管理端接口只应调用这里，不要再手写判断；
+// internal/routeaudit 的测试会在路由层面检查每条对外接口都有鉴权。
+func RequireAdmin(w http.ResponseWriter, r *http.Request) bool {
+	if IsAdmin(r) {
+		return true
+	}
+	Fail(w, r, http.StatusForbidden, "需要管理员权限")
+	return false
+}
+
+// AdminOnly 是 RequireAdmin 的中间件形态，用于把一个服务的全部对外路由整体
+// 包住（管理端 BFF）。网关对 /api/v1/admin 已有角色闸门，这里是第二层：
+// 服务端口被旁路暴露或网关路由回归时，管理动作仍然要求管理员身份。
+func AdminOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !RequireAdmin(w, r) {
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// RequireLogin 是「必须带身份」的统一闸门：没有可信身份（既非网关注入、
+// 也非合法 token、也不是服务间调用）即 401。
+func RequireLogin(w http.ResponseWriter, r *http.Request) (uid, role string, ok bool) {
+	uid, role, _ = Identity(r)
+	if uid != "" || IsInternal(r) {
+		return uid, role, true
+	}
+	Fail(w, r, http.StatusUnauthorized, "请先登录")
+	return "", "", false
+}

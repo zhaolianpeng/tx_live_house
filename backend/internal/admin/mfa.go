@@ -20,11 +20,10 @@ import (
 // ---------------------------------------------------------------------------
 
 func (s *Service) disableUserMFA(w http.ResponseWriter, r *http.Request) {
-	uid, role, _ := shared.Identity(r)
-	if role != "admin" {
-		shared.Fail(w, r, http.StatusForbidden, "仅管理员可执行 MFA 兜底停用")
+	if !shared.RequireAdmin(w, r) {
 		return
 	}
+	uid, _, _ := shared.Identity(r)
 	var in struct {
 		Reason string `json:"reason"`
 	}

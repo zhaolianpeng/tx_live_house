@@ -31,9 +31,9 @@ import (
 // ---------------------------------------------------------------------------
 
 const (
-	// 单笔充值上限 500 元（50000 分）：与邀请单笔消费上限同一量级，
+	// 单笔充值上限取 shared.MaxCoinRechargeFen：与邀请单笔消费上限同一量级，
 	// 超出这个量级应当走对公或人工，而不是让一次误点就能预存大额。
-	coinMaxRechargeFen = 50000
+	coinMaxRechargeFen = shared.MaxCoinRechargeFen
 	// 余额上限 100000 金币（= 1 万元）：防止「无限预存」把预付余额做成事实上的储值卡。
 	coinMaxBalance = 100000
 	coinEntryLimit = 20

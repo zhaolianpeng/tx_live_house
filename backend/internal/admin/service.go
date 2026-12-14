@@ -12,7 +12,18 @@ type Service struct{}
 
 func New() *Service { return &Service{} }
 
+// Register 挂载管理端路由。v3.71 起全部 /api/v1/admin/* 由 shared.AdminOnly
+// 整体包住：此前这些处理函数自身没有任何身份判断，安全边界完全取决于
+// 「路由挂在哪、网关有没有拦」这一层；网关的角色闸门仍在，这里是第二层。
+// 只读合规说明（/api/v1/compliance）对所有角色开放，不经过闸门。
 func (s *Service) Register(mux *http.ServeMux) {
+	inner := http.NewServeMux()
+	s.register(inner)
+	mux.Handle("/api/v1/admin/", shared.AdminOnly(inner))
+	mux.HandleFunc("GET /api/v1/compliance", s.compliance)
+}
+
+func (s *Service) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/admin/dashboard", s.dashboard)
 	mux.HandleFunc("GET /api/v1/admin/reviews", s.reviews)
 	mux.HandleFunc("POST /api/v1/admin/reviews/{id}", s.decideReview)
@@ -21,8 +32,6 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/admin/broadcasts/{id}/force-close", s.forceClose)
 	mux.HandleFunc("GET /api/v1/admin/audit", s.audit)
 	mux.HandleFunc("GET /api/v1/admin/compliance", s.compliance)
-	// 只读合规说明对所有角色开放，不暴露任何业务数据。
-	mux.HandleFunc("GET /api/v1/compliance", s.compliance)
 	mux.HandleFunc("POST /api/v1/admin/ban", s.ban)
 	mux.HandleFunc("POST /api/v1/admin/terminate", s.terminate)
 	// v3.30 下线 POST /api/v1/admin/simulate-scan（演示用机审回调模拟）：

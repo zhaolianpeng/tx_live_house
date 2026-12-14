@@ -19,8 +19,7 @@ import (
 // ---------------------------------------------------------------------------
 
 func (s *Service) moderationLexicon(w http.ResponseWriter, r *http.Request) {
-	if _, role, _ := shared.Identity(r); role != "admin" && !shared.IsInternal(r) {
-		shared.Fail(w, r, http.StatusForbidden, "需要管理员权限")
+	if !shared.RequireAdmin(w, r) {
 		return
 	}
 	st := shared.ModerationState()
@@ -54,8 +53,7 @@ func fetchShadowAggregate(r *http.Request) (map[string]any, string) {
 }
 
 func (s *Service) moderationLexiconReload(w http.ResponseWriter, r *http.Request) {
-	if _, role, _ := shared.Identity(r); role != "admin" && !shared.IsInternal(r) {
-		shared.Fail(w, r, http.StatusForbidden, "需要管理员权限")
+	if !shared.RequireAdmin(w, r) {
 		return
 	}
 	actor, _, _ := shared.Identity(r)

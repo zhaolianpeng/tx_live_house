@@ -621,8 +621,7 @@ func (s *Service) kyc(w http.ResponseWriter, r *http.Request) {
 }
 
 func requireAdmin(r *http.Request) error {
-	_, role, _ := shared.Identity(r)
-	if role != "admin" && !shared.IsInternal(r) {
+	if !shared.IsAdmin(r) {
 		return errors.New("forbidden")
 	}
 	return nil

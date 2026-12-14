@@ -252,11 +252,12 @@ func TestMockPayGuard(t *testing.T) {
 	s, mux := newBillingForPay(t)
 	id := newOrder(t, s, 5000)
 
-	// 他人订单：即使开着演示直付也不能替别人付款。
+	// 他人订单：即使开着演示直付也不能替别人付款。v3.71 起与退款、订单详情
+	// 同口径返回 403（此前是 400，会把调用方引向排查请求参数）。
 	code, _ := call(t, mux, http.MethodPost, "/api/v1/orders/"+id+"/pay", `{}`,
 		map[string]string{"X-Gateway": "1", "X-User-ID": "usr_other", "X-User-Role": "user"})
-	if code != http.StatusBadRequest {
-		t.Fatalf("他人订单应被拒绝，实际 %d", code)
+	if code != http.StatusForbidden {
+		t.Fatalf("他人订单应被拒绝（403），实际 %d", code)
 	}
 	if order, _ := s.orders.Get(id); order.State != "frozen" {
 		t.Fatal("越权直付不得改订单状态")

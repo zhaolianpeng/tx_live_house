@@ -161,8 +161,7 @@ func itoa(n int) string {
 
 // listInsider 给管理端看当前窗口的聚合视图（谁在密集执行什么）。
 func (s *Service) listInsider(w http.ResponseWriter, r *http.Request) {
-	if _, role, _ := shared.Identity(r); role != "admin" && !shared.IsInternal(r) {
-		shared.Fail(w, r, http.StatusForbidden, "需要管理员权限")
+	if !shared.RequireAdmin(w, r) {
 		return
 	}
 	now := time.Now()

@@ -236,10 +236,15 @@ func isNetClose(err error) bool {
 }
 
 // wsStats 供健康检查与冒烟断言：观察当前房间的长连数量与成员。
+// 连接用户 id 属于房间内信息，读取同样须持房间令牌或为房间成员。
 func (s *Service) wsStats(w http.ResponseWriter, r *http.Request) {
 	roomID := r.PathValue("id")
-	if _, ok := s.rooms.Get(roomID); !ok {
+	room, ok := s.rooms.Get(roomID)
+	if !ok {
 		shared.Fail(w, r, http.StatusNotFound, "房间不存在")
+		return
+	}
+	if !requireRoomAccess(w, r, room) {
 		return
 	}
 	ids := []string{}

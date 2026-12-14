@@ -1,6 +1,7 @@
 package signaling
 
 import (
+	"crypto/subtle"
 	"log"
 	"net/http"
 	"time"
@@ -67,12 +68,18 @@ func (s *Service) createRoom(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) issueToken(w http.ResponseWriter, r *http.Request) {
 	uid, _, _ := shared.Identity(r)
+	if uid == "" {
+		// v3.71：房间令牌是两端共享的私密凭证，只签给登录用户中的房间成员。
+		// 此前「无身份」会跳过成员校验直接发令牌（网关在外层挡着，旁路即泄露）。
+		shared.Fail(w, r, http.StatusUnauthorized, "请先登录")
+		return
+	}
 	room, ok := s.rooms.Get(r.PathValue("id"))
 	if !ok || room.Closed {
 		shared.Fail(w, r, http.StatusNotFound, "房间不存在或已关闭")
 		return
 	}
-	if uid != "" && !contains(room.Members, uid) {
+	if !contains(room.Members, uid) {
 		shared.Fail(w, r, http.StatusForbidden, "非本房间成员")
 		return
 	}
@@ -131,8 +138,35 @@ func (s *Service) pushSignal(w http.ResponseWriter, r *http.Request) {
 	shared.Created(w, r, sig)
 }
 
+// requireRoomAccess 是房间读口的统一闸门（v3.71）。
+//
+// 房间里有两端私密的协商内容（SDP / ICE）与成员身份。此前只有 issueToken 与
+// presence 校验成员身份，pullSignals 的令牌是「带了才校验」——不带令牌的登录
+// 用户可以读任意房间的信令；peers / getRoom / ws-stats 则完全不验身份。
+// 规则只有两条：持有当前房间令牌，或是房间成员（以可信身份为准）。令牌只
+// 签发给成员，所以「持令牌」等价于「经成员端授权」。
+func requireRoomAccess(w http.ResponseWriter, r *http.Request, room shared.Room) bool {
+	uid, _, _ := shared.Identity(r)
+	if tok := r.Header.Get("X-Room-Token"); tok != "" {
+		if subtle.ConstantTimeCompare([]byte(tok), []byte(room.Token)) != 1 {
+			shared.Fail(w, r, http.StatusForbidden, "房间令牌无效或已过期")
+			return false
+		}
+		return true
+	}
+	if uid == "" {
+		shared.Fail(w, r, http.StatusUnauthorized, "请先登录")
+		return false
+	}
+	if !contains(room.Members, uid) {
+		shared.Fail(w, r, http.StatusForbidden, "非本房间成员")
+		return false
+	}
+	return true
+}
+
 // pullSignals 供两端轮询拉取对端信令。跨端协商场景下可用 exclude_from 过滤自身消息；
-// 若调用方携带 X-Room-Token，则必须匹配房间当前令牌，避免越权读取协商内容。
+// 读取须持房间令牌或为房间成员（见 requireRoomAccess）。
 func (s *Service) pullSignals(w http.ResponseWriter, r *http.Request) {
 	roomID := r.PathValue("id")
 	room, ok := s.rooms.Get(roomID)
@@ -140,8 +174,7 @@ func (s *Service) pullSignals(w http.ResponseWriter, r *http.Request) {
 		shared.Fail(w, r, http.StatusNotFound, "房间不存在")
 		return
 	}
-	if tok := r.Header.Get("X-Room-Token"); tok != "" && tok != room.Token {
-		shared.Fail(w, r, http.StatusForbidden, "房间令牌无效或已过期")
+	if !requireRoomAccess(w, r, room) {
 		return
 	}
 	after := r.URL.Query().Get("after")
@@ -167,6 +200,9 @@ func (s *Service) peers(w http.ResponseWriter, r *http.Request) {
 	room, ok := s.rooms.Get(r.PathValue("id"))
 	if !ok {
 		shared.Fail(w, r, http.StatusNotFound, "房间不存在")
+		return
+	}
+	if !requireRoomAccess(w, r, room) {
 		return
 	}
 	last := map[string]string{}
@@ -211,6 +247,9 @@ func (s *Service) getRoom(w http.ResponseWriter, r *http.Request) {
 	room, ok := s.rooms.Get(r.PathValue("id"))
 	if !ok {
 		shared.Fail(w, r, http.StatusNotFound, "房间不存在")
+		return
+	}
+	if !requireRoomAccess(w, r, room) {
 		return
 	}
 	shared.OK(w, r, map[string]any{

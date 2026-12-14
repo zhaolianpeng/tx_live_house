@@ -58,8 +58,8 @@ func (s *Service) seedRules() {
 	defaults := []shared.RiskRule{
 		{ID: "rule_kyc", Name: "实名与成年人准入", Scene: "session.create", Threshold: 0, Action: "deny", Enabled: true},
 		{ID: "rule_blacklist", Name: "黑名单拦截", Scene: "session.create", Threshold: 0, Action: "deny", Enabled: true},
-		{ID: "rule_frequency", Name: "10 分钟内发起次数", Scene: "session.create", Threshold: 8, Action: "deny", Enabled: true},
-		{ID: "rule_single_amount", Name: "单笔订单上限（分）", Scene: "order.create", Threshold: 50000, Action: "deny", Enabled: true},
+		{ID: "rule_frequency", Name: "10 分钟内发起次数", Scene: "session.create", Threshold: shared.DefaultFrequencyLimit, Action: "deny", Enabled: true},
+		{ID: "rule_single_amount", Name: "单笔订单上限（分）", Scene: "order.create", Threshold: shared.MaxSingleSpendFen, Action: "deny", Enabled: true},
 		{ID: "rule_daily_amount", Name: "单日累计消费上限（分）", Scene: "order.create", Threshold: 200000, Action: "deny", Enabled: true},
 		{ID: "rule_safety", Name: "内容违规联动升级", Scene: "safety.violation", Threshold: 1, Action: "ban", Enabled: true},
 	}
@@ -139,12 +139,9 @@ func (s *Service) writeAudit(actor, action, target, payload string) shared.Audit
 // v3.70 的缺口：审计日志、风险事件、黑名单三个读口此前没有任何身份判断，
 // 而网关对 /api/v1/risk/* 的读请求不设角色规则——任意登录用户都能拉到全量
 // 审计链。同包的内部人视图与 shadow 聚合早就做了校验，这里补齐并收成一个函数。
+// v3.71 起判断本身收口到 shared.RequireAdmin，这里只保留包内的历史名字。
 func requireAdminView(w http.ResponseWriter, r *http.Request) bool {
-	if _, role, _ := shared.Identity(r); role != "admin" && !shared.IsInternal(r) {
-		shared.Fail(w, r, http.StatusForbidden, "需要管理员权限")
-		return false
-	}
-	return true
+	return shared.RequireAdmin(w, r)
 }
 
 func (s *Service) listAudit(w http.ResponseWriter, r *http.Request) {
@@ -156,7 +153,11 @@ func (s *Service) listAudit(w http.ResponseWriter, r *http.Request) {
 }
 
 // verifyAudit 重算整条哈希链，用于证明审计日志未被篡改或删除。
+// 链的完整性结论只对管理端有意义，对普通用户暴露则等于告知「审计是否被改过」。
 func (s *Service) verifyAudit(w http.ResponseWriter, r *http.Request) {
+	if !shared.RequireAdmin(w, r) {
+		return
+	}
 	logs := s.audits.List()
 	sort.Slice(logs, func(i, j int) bool { return logs[i].Seq < logs[j].Seq })
 	checked := 0
@@ -253,7 +254,16 @@ func (s *Service) violation(w http.ResponseWriter, r *http.Request) {
 }
 
 // evaluate 是建会话/下单前的前置风控闸门。
+//
+// v3.71：只接受服务间调用（session-svc 在建会话 / 下单时带内部令牌调用）。
+// 此前任何登录用户都能对任意 user_id 触发评估并写入风控事件——既能替别人
+// 占满 10 分钟频次额度（相当于把他人锁在下单外），也能把伪造的风险事件
+// 写进别人的档案。
 func (s *Service) evaluate(w http.ResponseWriter, r *http.Request) {
+	if !shared.IsInternal(r) {
+		shared.Fail(w, r, http.StatusForbidden, "风控评估仅限服务间调用")
+		return
+	}
 	var in struct {
 		UserID    string `json:"user_id"`
 		Scene     string `json:"scene"`
@@ -340,9 +350,11 @@ func (s *Service) evaluate(w http.ResponseWriter, r *http.Request) {
 }
 
 // 判定内置默认值；规则表里对应规则被停用或缺失时回退到这里。
+// 单笔上限与频次上限取 shared 的唯一来源：下单 / 付费邀请入口用的是同一组数字，
+// 两边不一致就会出现「入口放行、风控拒绝」的矛盾闸门。
 const (
-	defFrequencyLimit  = 8      // 10 分钟内同场景发起次数
-	defSingleAmountFen = 50000  // 单笔上限（分）
+	defFrequencyLimit  = shared.DefaultFrequencyLimit
+	defSingleAmountFen = shared.MaxSingleSpendFen
 	defDailyAmountFen  = 200000 // 单日累计上限（分）
 	defFrequencyWindow = 10 * time.Minute
 )
