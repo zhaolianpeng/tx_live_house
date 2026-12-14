@@ -96,6 +96,25 @@ func (s *Service) deviceCooldownActive(uid, device string) bool {
 	return time.Since(rec.FirstSeen) < cooldown
 }
 
+// wipeDeviceTrust 撤销某账号的全部设备信任（v3.67）：重置口令、应急解冻、
+// 退出所有设备这类「账号可能被入侵」的信号事件发生时调用——冷却窗保护的
+// 应当是「从最近一次入侵信号起 24 小时」，而不是「从设备首次出现起 24 小时」；
+// 否则攻击者的设备只要撑过第一次冷却就永久是「老设备」，第二次入侵时
+// 冷却窗形同虚设。撤销后所有设备重新登记首见（含本机——刚完成处置的
+// 本机同样回到冷却窗，与 v3.64「冷却只看首见时间」口径一致）。
+func (s *Service) wipeDeviceTrust(uid string) int {
+	if uid == "" {
+		return 0
+	}
+	wiped := 0
+	for _, rec := range s.devTrust.Find(func(v deviceTrust) bool { return v.UserID == uid }) {
+		if s.devTrust.Delete(rec.ID) {
+			wiped++
+		}
+	}
+	return wiped
+}
+
 // requireTrustedDevice 是导出/绑定通行密钥共用的冷却闸门：
 // 冷却中返回 false 并已写好 403 响应（带 device_cooldown 标记供前端定制提示）。
 func (s *Service) requireTrustedDevice(w http.ResponseWriter, r *http.Request, uid, feature string) bool {

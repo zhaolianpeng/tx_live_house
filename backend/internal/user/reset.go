@@ -284,10 +284,14 @@ func (s *Service) confirmPasswordReset(w http.ResponseWriter, r *http.Request) {
 	if wiped > 0 {
 		log.Printf("[user] password reset wiped %d passkey(s) for %s", wiped, target.ID)
 	}
+	// v3.67：重置是明确的入侵响应信号——撤销全部设备信任，让每一台设备
+	// （含本人的）在下一次登录时重新登记首见、重新进入冷却窗。否则攻击者的
+	// 设备只要撑过第一次冷却就是永久的「老设备」，第二次入侵导出无阻碍。
+	dtWiped := s.wipeDeviceTrust(target.ID)
 
 	_ = shared.Post(r.Context(), "risk", "/internal/audit", map[string]any{
 		"actor": target.ID, "action": "auth.password.reset", "target": target.ID,
-		"payload": fmt.Sprintf("sms-code wiped_passkeys=%d", wiped),
+		"payload": fmt.Sprintf("sms-code wiped_passkeys=%d wiped_devices=%d", wiped, dtWiped),
 	}, nil)
 	if err := shared.Post(r.Context(), "notify", "/internal/notifications", map[string]any{
 		"user_id": target.ID, "title": "密码已重置",

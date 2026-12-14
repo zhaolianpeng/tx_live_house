@@ -3,6 +3,7 @@ package user
 import (
 	"context"
 	"crypto/subtle"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -309,9 +310,13 @@ func (s *Service) confirmEmergencyUnfreeze(w http.ResponseWriter, r *http.Reques
 	}
 	pushStatusToGateway(r.Context(), updated.ID, updated.TokenVer, "active")
 	s.revokeAllSessions(r.Context(), updated.ID, "emergency_unfreeze")
+	// v3.67：应急冻结正是「账号疑似被接管」的信号事件——解冻时撤销全部设备
+	// 信任，所有设备下次登录重新冷却（v3.64 诚实边界声明「残余风险由应急冻结
+	// 兜底」，兜底本身必须撤销攻击者已挣到的设备信任才成立）。
+	dtWiped := s.wipeDeviceTrust(updated.ID)
 	_ = shared.Post(r.Context(), "risk", "/internal/audit", map[string]any{
 		"actor": updated.ID, "action": "auth.emergency.unfreeze", "target": updated.ID,
-		"payload": "three-factor sms emergency unfreeze",
+		"payload": fmt.Sprintf("three-factor sms emergency unfreeze wiped_devices=%d", dtWiped),
 	}, nil)
 	_ = shared.Post(r.Context(), "notify", "/internal/notifications", map[string]any{
 		"user_id": updated.ID,

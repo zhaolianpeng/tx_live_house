@@ -5255,6 +5255,125 @@ def main():
     check("v3.66 撤销后真签名 passkey 登录恢复（计数器单调递增）", code == 200
           and bool((d.get("data") or {}).get("token")), f"code={code} msg={d.get('message')}")
 
+    # ---------------- v3.67 设备信任撤销（入侵信号事件重启冷却窗） ----------------
+    print("\n  -- v3.67 设备信任撤销 --")
+
+    # v3.64 的冷却只保护「第一次入侵」：攻击者设备撑过 24h 就永久是老设备，
+    # 重置口令 / 应急解冻 / 退出所有设备都不撤销它的信任。v3.67 让这三类信号
+    # 事件清空全部设备信任。冒烟在冷却=24h 的独立实例上验证：多台设备登记 →
+    # 重置口令 → 审计 payload 带 wiped_devices=N（撤销了几台设备的信任）→
+    # 行为链完整（重新登录不被拦、导出冷却重启）。老设备放行的正向路径与
+    # 回拨验证由 Go 单测钉住（冒烟无法回拨首见时间）。
+    rv_dir = tempfile.mkdtemp(prefix="smoke_rv_")
+    rv_env = {k: v for k, v in os.environ.items()}
+    rv_env.update({
+        "PORT": "19903", "SNAPSHOT_DIR": rv_dir, "SNAPSHOT_HMAC_KEY": "smoke-rv-key",
+        "DEVICE_TRUST_COOLDOWN_HOURS": "24",
+        "SERVICE_NOTIFY_URL": "http://127.0.0.1:19996",
+        "SERVICE_RISK_URL": RISK_BASE,  # 审计写入主链，供管理端 audit-log 检查
+        "INTERNAL_TOKEN": INTERNAL_TOKEN,
+    })
+    rv_logf = open(os.path.join(ROOT, ".run", "log", "user-svc.log"), "a")
+    # Go log.Printf 写 stderr（SMS log provider 的验证码行在其中），
+    # 必须并入主 user-svc.log，last_sms_code 才取得到独立实例投递的码。
+    proc = subprocess.Popen([user_bin], env=rv_env, stdout=rv_logf, stderr=rv_logf)
+    up67 = False
+    for _ in range(50):
+        time.sleep(0.1)
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:19903/healthz", timeout=1) as resp:
+                up67 = resp.status == 200
+                if up67:
+                    break
+        except Exception:
+            continue
+    check("v3.67 撤销临时实例启动", up67)
+
+    def rv_raw(method, path, body=None, ua=None, uid=None, token=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request("http://127.0.0.1:19903" + path, data=data, method=method)
+        req.add_header("Content-Type", "application/json")
+        if ua:
+            req.add_header("User-Agent", ua)
+        if uid:
+            req.add_header("X-Gateway", "1")
+            req.add_header("X-User-ID", uid)
+            req.add_header("X-User-Role", "user")
+        if token:
+            req.add_header("Authorization", "Bearer " + token)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode() or "{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode() or "{}")
+
+    rv_phone = "13970000001"
+    code, d = rv_raw("POST", "/api/v1/auth/register",
+                     {"phone": rv_phone, "password": "Revoke@42Qm", "nickname": "信任撤销"})
+    rv_uid = ((d.get("data") or {}).get("user") or {}).get("id", "")
+    check("v3.67 前置：独立实例注册成功", code in (201, 409) and bool(rv_uid), f"code={code}")
+    # 三台设备各登录一次（UA 家族各异 → 三条首见记录）。
+    code, d = rv_raw("POST", "/api/v1/auth/login",
+                     {"phone": rv_phone, "password": "Revoke@42Qm"},
+                     ua="Mozilla/5.0 (smoke) Chrome/120.0 Safari/537")
+    rv_token = ((d.get("data") or {}).get("token") or "")
+    code, d = rv_raw("POST", "/api/v1/auth/login",
+                     {"phone": rv_phone, "password": "Revoke@42Qm"},
+                     ua="Mozilla/5.0 (attacker) Firefox/120.0")
+    check("v3.67 前置：Chrome/Firefox 各登录一次", code == 200 and bool(rv_token), f"code={code}")
+    code, d = rv_raw("POST", "/api/v1/account/export", {}, uid=rv_uid,
+                     ua="Mozilla/5.0 (attacker) Firefox/120.0")
+    check("v3.67 基线：陌生设备导出被冷却拒绝", code == 403
+          and d.get("data", {}).get("device_cooldown") is True, f"code={code}")
+
+    # 入侵响应信号 ①：重置口令 → 全部设备信任撤销（审计 payload 可见）。
+    code, d = rv_raw("POST", "/api/v1/auth/password-reset/request", {"phone": rv_phone})
+    rv_sms = last_sms_code(rv_phone)
+    code, d = rv_raw("POST", "/api/v1/auth/password-reset/confirm",
+                     {"phone": rv_phone, "code": rv_sms, "new_password": "Revoke@42New"})
+    check("v3.67 口令重置成功", code == 200, f"code={code} msg={d.get('message')}")
+    code, d = call("GET", "/api/v1/risk/audit-log", token=admin_token)
+    rv_reset_wiped = 0
+    for it in (d.get("data", {}).get("items") or []):
+        if it.get("action") == "auth.password.reset" and it.get("target") == rv_uid:
+            m67 = re.search(r"wiped_devices=(\d+)", it.get("payload") or "")
+            if m67:
+                rv_reset_wiped = int(m67.group(1))
+    check("v3.67 重置审计 payload 带 wiped_devices>=2（全部设备信任被撤销）",
+          rv_reset_wiped >= 2, f"wiped_devices={rv_reset_wiped}")
+    # 行为链：重置后重新登录不被拦（登录不是封锁），导出冷却重启。
+    code, d = rv_raw("POST", "/api/v1/auth/login",
+                     {"phone": rv_phone, "password": "Revoke@42New"},
+                     ua="Mozilla/5.0 (attacker) Firefox/120.0")
+    check("v3.67 重置后重新登录不被拦", code == 200, f"code={code}")
+    code, d = rv_raw("POST", "/api/v1/account/export", {}, uid=rv_uid,
+                     ua="Mozilla/5.0 (attacker) Firefox/120.0")
+    check("v3.67 重置后导出冷却重启（止损窗口重新计时）", code == 403
+          and d.get("data", {}).get("device_cooldown") is True, f"code={code}")
+
+    # 入侵响应信号 ②：退出所有设备 → 设备信任一并撤销（本机也重新冷却）。
+    code, d = rv_raw("POST", "/api/v1/auth/logout-all", {}, uid=rv_uid,
+                     ua="Mozilla/5.0 (smoke) Chrome/120.0 Safari/537")
+    check("v3.67 退出所有设备成功", code == 200, f"code={code}")
+    code, d = call("GET", "/api/v1/risk/audit-log", token=admin_token)
+    rv_revoke_wiped = 0
+    for it in (d.get("data", {}).get("items") or []):
+        if it.get("action") == "auth.token.revoke" and it.get("target") == rv_uid:
+            m67 = re.search(r"wiped_devices=(\d+)", it.get("payload") or "")
+            if m67:
+                rv_revoke_wiped = int(m67.group(1))
+    check("v3.67 退出所有设备审计 payload 带 wiped_devices>=1",
+          rv_revoke_wiped >= 1, f"wiped_devices={rv_revoke_wiped}")
+    code, d = rv_raw("POST", "/api/v1/account/export", {}, uid=rv_uid,
+                     ua="Mozilla/5.0 (smoke) Chrome/120.0 Safari/537")
+    check("v3.67 退出所有设备后本机导出同样冷却", code == 403
+          and d.get("data", {}).get("device_cooldown") is True, f"code={code}")
+
+    proc.terminate()
+    proc.wait(timeout=5)
+    rv_logf.close()
+    shutil.rmtree(rv_dir, ignore_errors=True)
+
     # ---------------- v3.42 幂等键归档 ----------------
     print("\n  -- v3.42 幂等键归档 --")
 

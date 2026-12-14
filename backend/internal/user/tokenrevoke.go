@@ -2,6 +2,7 @@ package user
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"time"
@@ -75,9 +76,12 @@ func (s *Service) logoutAll(w http.ResponseWriter, r *http.Request) {
 	// v3.14：全部会话标记为已退出（新 token 随后签发，自成一行）。
 	// 列表若不跟随，就会显示一堆实际已失效的旧会话，用户会以为「踢了没生效」。
 	s.revokeAllSessions(r.Context(), uid, "logout_all")
+	// v3.67：「退出所有设备」的语义就是怀疑其它设备——设备信任一并撤销，
+	// 所有设备下次登录重新冷却（本机也重新登记首见，与冷却只看首见一致）。
+	dtWiped := s.wipeDeviceTrust(uid)
 	_ = shared.Post(r.Context(), "risk", "/internal/audit", map[string]any{
 		"actor": uid, "action": "auth.token.revoke", "target": uid,
-		"payload": "all-devices",
+		"payload": fmt.Sprintf("all-devices wiped_devices=%d", dtWiped),
 	}, nil)
 	shared.OK(w, r, map[string]any{
 		"revoked": true, "version": u.TokenVer, "token": s.issueToken(u, r),
