@@ -217,6 +217,7 @@ func (s *Service) requestEmergencyUnfreeze(w http.ResponseWriter, r *http.Reques
 		dispatchEmergencyCode(s, phone, code)
 		return nil
 	}
+	s.sweepStaleCodes(now) // v3.69：匿名可达的写入点，顺手触发惰性清扫
 	if _, ok, err := s.codes.Mutate(id, apply); err != nil {
 		shared.Fail(w, r, http.StatusInternalServerError, "验证码发送失败，请稍后重试")
 		return

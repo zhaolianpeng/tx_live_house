@@ -169,6 +169,7 @@ func (s *Service) requestCloseCancelCode(w http.ResponseWriter, r *http.Request)
 		applyNewCode(v, phone, code, now, shared.SMSCodeTTL(), closeScene)
 		return nil
 	}
+	s.sweepStaleCodes(now) // v3.69：匿名可达的写入点，顺手触发惰性清扫
 	if _, okMut, errMut := s.codes.Mutate(id, apply); errMut != nil || !okMut {
 		s.codes.Create(smsCode{ID: id, Scene: closeScene})
 		_, _, _ = s.codes.Mutate(id, apply)

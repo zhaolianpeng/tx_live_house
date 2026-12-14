@@ -150,6 +150,12 @@ func (s *Service) loginFail(phone, ipMask string) (time.Duration, bool) {
 		return nil
 	}
 
+	// v3.69：任意手机号登录失败都会在这里建行，是匿名可达的写入点——顺手
+	// 触发过期记录的惰性清扫（按间隔节流，见 stalerecords.go）。
+	s.sweepStaleAttempts(now)
+
+	s.guardWriteMu.Lock()
+	defer s.guardWriteMu.Unlock()
 	if _, ok, _ := s.guard.attempts.Mutate(id, apply); !ok {
 		// 首次失败：先幂等创建一行空记录，再走同一条计算路径，
 		// 这样并发首错（两个请求同时 Create）也不会把计数丢掉。

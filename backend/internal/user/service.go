@@ -33,6 +33,11 @@ type Service struct {
 	waChallenges map[string]waChallenge
 	// v3.68 质询表上次清扫时刻（惰性清扫节流，见 webauthn.go putChallenge）。
 	waSweptAt time.Time
+	// v3.69 匿名可达存储表的惰性清扫节流，以及登录失败记录「读改写」与
+	// 「判定过期并删除」之间的互斥（见 stalerecords.go）。
+	sweepMu                       sync.Mutex
+	attemptsSweptAt, codesSweptAt time.Time
+	guardWriteMu                  sync.Mutex
 	// v3.60 应急冻结：24h 窗口内的冻结次数记录（防滥用，见 emergency.go）。
 	freezeMu  sync.Mutex
 	freezeLog map[string][]time.Time

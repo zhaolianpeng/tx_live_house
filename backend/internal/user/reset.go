@@ -118,6 +118,7 @@ func (s *Service) requestPasswordReset(w http.ResponseWriter, r *http.Request) {
 		applyNewCode(v, phone, code, now, ttl, resetScene)
 		return nil
 	}
+	s.sweepStaleCodes(now) // v3.69：匿名可达的写入点，顺手触发惰性清扫
 	_, ok, err := s.codes.Mutate(id, apply)
 	if err != nil {
 		shared.Fail(w, r, http.StatusInternalServerError, "验证码发送失败，请稍后重试")
