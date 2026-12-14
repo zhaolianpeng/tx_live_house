@@ -10,7 +10,7 @@
 ├── bin/                    # 10 个静态编译的 linux/amd64 二进制（-trimpath -s -w）
 ├── web/                    # 前端构建产物，网关通过 WEB_DIST 托管
 ├── moderation/lexicon.json # 内容安全词表（可热加载）
-├── scripts/smoke.py        # 全链路冒烟（642 条断言）
+├── scripts/smoke.py        # 全链路冒烟（v3.71：994 条断言）
 ├── .run/log/               # 各服务 stdout/stderr
 ├── .run/pid/               # 进程号（run.sh 写入，stop.sh 读取）
 ├── .env                    # 运行环境与密钥，权限 0600
@@ -401,3 +401,56 @@ ALERT_WEBHOOK_URL=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxx
 - 验证码走日志通道（`SMS_PROVIDER=log`），生产必须换 http 通道，否则等于把验证码发给所有能看日志的人。
 - 没有 TURN 中继：跨运营商/对称 NAT 场景 WebRTC 连不通（同局域网可用）。
 - 已启用 MySQL 持久化（单库单实例，无主从/备份策略）；无真实 KMS；无限速网关之外的 WAF。
+- 私有衣橱照片（v3.33 起）落在本机目录：未配置 `UPLOAD_DIR` 时为 `./data/uploads`（systemd 下即
+  `/opt/live-platform/data/uploads`）。`backup.sh` 只导出数据库，**不含这个目录**。
+
+## 8. 版本升级
+
+### 标准步骤
+
+原则：先传到暂存目录并校验，确认无误后才替换线上文件；`.env` 不动；回滚副本不放在 `bin/`
+（`run.sh` 会执行 `bin/` 下的每个文件）。
+
+```bash
+# ① 本机交叉编译（项目根目录），产物为静态链接的 linux/amd64
+cd backend && for d in cmd/*/; do \
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
+    -o "../.run/release/bin/$(basename "$d")" "./$d"; done
+#    前端：cd web && npm run build（产物在 web/dist）
+
+# ② 打包 bin/、web/dist/、scripts/smoke.py，COPYFILE_DISABLE=1 避免带入 macOS 的 ._ 文件，
+#    连同 sha256 清单传到 /opt/live-platform/.incoming/<版本>/，解包后 sha256sum -c 清单
+
+# ③ 服务器上执行（中断约数秒）
+sudo systemctl stop live-platform
+sudo /opt/live-platform/backup.sh                       # 升级前的全库备份
+mkdir -p /opt/live-platform/.rollback/<日期> && cd /opt/live-platform \
+  && cp -a bin web scripts .rollback/<日期>/            # 回滚副本
+rsync -a --delete .incoming/<版本>/bin/ bin/
+rsync -a --delete .incoming/<版本>/web/ web/
+cp .incoming/<版本>/scripts/smoke.py scripts/smoke.py
+find bin web scripts -name '._*' -delete
+chmod 755 bin/* web/assets && chmod 644 web/index.html web/assets/*   # 从 macOS 传来的文件常是 700
+sudo systemctl start live-platform && bash status.sh
+```
+
+升级后核对：`status.sh` 十个端口与聚合状态、JS 的下载大小与缓存头（见 §5）、
+`kv_store` 行数与升级前一致、日志里没有 `fallback to memory table`、一次登录。
+
+### 回滚
+
+回滚会把数据库恢复到升级前的备份，**升级之后写入的数据会丢失**。
+
+```bash
+sudo systemctl stop live-platform
+cd /opt/live-platform
+rsync -a --delete .rollback/<日期>/bin/ bin/ && rsync -a --delete .rollback/<日期>/web/ web/
+gunzip -c .backup/liveplatform-<升级前备份时间>.sql.gz | sudo mysql --defaults-file=/etc/mysql/debian.cnf
+sudo systemctl start live-platform
+```
+
+### 记录
+
+| 日期 | 从 → 到 | 结果 |
+|---|---|---|
+| 2026-12-14 | 2026-11-17 构建的版本（本文档记载至 v3.29a）→ v3.71 | 存量数据直接升级，未清库。停服到十端口全部 200 约 2 秒；升级前后 854 行 / 46 张逻辑表一致；管理员与演示用户用原口令登录成功；审计链 267 条校验完整；管理端只读接口均 200，普通用户访问管理端 403；`healthcheck.sh` 退出码 0。回滚副本在 `.rollback/20261214-pre-v3.71/`，升级前备份为 `liveplatform-2026-12-14-1755.sql.gz`。未在服务器上重跑冒烟（需清库）；公网 18080 是否可达未从服务器外部确认 |
