@@ -73,8 +73,12 @@ sudo journalctl -u live-platform --since "2 min ago" | grep -E "停机信号|优
 | 角色 | 手机号 | 口令 |
 |---|---|---|
 | 管理员 | 13800000000 | **见服务器 `/.env` 的 `SEED_ADMIN_PASSWORD`**（v3.17 起不再写死代码里） |
-| 用户 | 13900000001 | `Demo@12345` |
-| 服务者 | 13900000002 | `Demo@12345` |
+| 用户 | 13900000001 | **见 `.env` 的 `SEED_DEMO_PASSWORD`**（部署时随机化，本表不宜写公开口令） |
+| 服务者 | 13900000002 | 同上，`SEED_DEMO_PASSWORD` |
+
+⚠️ README 主文档里的 `Demo@12345` 只对**本地开发**成立（`.env` 未配 `SEED_DEMO_PASSWORD` 时
+种子才落回公开默认值）。本实例 `.env` 已配随机值，v3.71 升级后实测：`.env` 值登录 200、
+`Demo@12345` 401。
 
 改种子口令：改 `.env` 的 `SEED_ADMIN_PASSWORD`（≥12 位，配错直接拒绝启动）→
 **先清空 `kv_store`**（种子只在空库时写入）→ `systemctl restart live-platform`。
@@ -397,7 +401,7 @@ ALERT_WEBHOOK_URL=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxx
 - 无 TLS：公网访问是明文 HTTP，口令与 token 会以明文过网。要上 TLS 需要一个解析到本机的域名 +
   `nginx-live-platform.conf.example`（注意：本机 `api.succ.online` 的证书已于 2026-07-20 过期）。
 - 支付为演示直付（`ALLOW_MOCK_PAY=true`），不接真实资金链路。
-- 演示用户 / 服务者口令仍是 `Demo@12345`（方便体验两类角色）；管理员口令已随机化。
+- 演示用户 / 服务者口令为 `.env` 的 `SEED_DEMO_PASSWORD`（部署时随机化，见 §3）；管理员口令已随机化。
 - 验证码走日志通道（`SMS_PROVIDER=log`），生产必须换 http 通道，否则等于把验证码发给所有能看日志的人。
 - 没有 TURN 中继：跨运营商/对称 NAT 场景 WebRTC 连不通（同局域网可用）。
 - 已启用 MySQL 持久化（单库单实例，无主从/备份策略）；无真实 KMS；无限速网关之外的 WAF。
