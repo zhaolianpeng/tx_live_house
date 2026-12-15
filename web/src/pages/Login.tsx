@@ -346,6 +346,21 @@ export default function Login() {
           面向穿搭顾问与情感倾听/关系咨询的一对一实时音视频平台。以专业资质为核心，按服务时长直付结算，
           全量内容抽检与强制合规闸门贯穿每一次会话。
         </p>
+        {/* v3.73：APP 下载二维码——主页左侧平台描述下方。图片由网关同源 /qr.png 提供
+            （web/public/qr.png），内容指向 nginx 的 /app-download/ 下载页而非直链 APK，
+            微信内置浏览器打不开 APK 时仍可引导用户跳系统浏览器。 */}
+        <div className="mt-24" style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
+          <img src="/qr.png" alt="连线 APP 下载二维码" width="132" height="132"
+            style={{ borderRadius: 10, background: '#fff', flex: 'none' }} />
+          <div>
+            <div style={{ fontWeight: 600 }}>手机扫码下载「连线」APP</div>
+            <div className="tiny dim mt-8">Android v1.4.0 · 也可在浏览器打开
+              <a href="http://82.156.54.232/app-download/" target="_blank" rel="noopener noreferrer"
+                style={{ color: 'var(--brand)', marginLeft: 4 }}>82.156.54.232/app-download</a></div>
+            <div className="tiny dim mt-8">安装时如提示「未知来源」请允许本次安装；微信内若无法直接下载，
+              请点右上角菜单「在浏览器中打开」。</div>
+          </div>
+        </div>
         <div className="hero-points">
           <div className="hero-point"><span className="hero-num">1</span><span>实名与成年人准入；服务者资质人工审核，未通过不可上线</span></div>
           <div className="hero-point"><span className="hero-num">2</span><span>建会话前置风控：黑名单、频次、单笔与单日消费上限</span></div>
