@@ -474,9 +474,11 @@ sudo systemctl start live-platform
 - 二维码：内容为下载页 URL `http://82.156.54.232/app-download/`（指向落地页而不是直链 APK，
   微信内置浏览器打不开 APK 时还能引导用户跳系统浏览器）。本机 `npm i qrcode` 生成，
   `jsqr` 回读验证可解码；生成物与落地页收在仓库 `deploy/app-download/`。
-- MIS 入口：`/home/ubuntu/gaokao-ai-backend/backend/admin/index.html` 顶栏 `toolbar-actions`
-  加「APP下载」按钮 + 弹层显示二维码。该页由 Gin 每请求从磁盘读取（`c.File("admin/index.html")`），
-  **改完即生效，无需重启**；改前备份为同目录 `index.html.bak.appdownload-20261214`。
+- **应用内入口（2026-12-15 起，v3.72）**：连线平台**主播端工作台**（`http://82.156.54.232:18080/#/host`）
+  页头新增「APP下载」按钮，弹层显示二维码。二维码图片收在 `web/public/qr.png`，构建产物落在站点根，
+  由网关同源提供（`http://82.156.54.232:18080/qr.png`）；网关静态分支按请求读盘，**发前端无需重启**。
+- MIS 入口：曾短暂加在 gaokao 管理平台顶栏（2026-12-14），**2026-12-15 按用户决定撤掉**，
+  页面已从备份 `index.html.bak.appdownload-20261214` 恢复原状（备份保留在原目录）。
 
 **换新 APK**：本机 `android/dist/live-platform.apk` 覆盖 `/opt/app-downloads/live-platform.apk`
 即可，二维码与落地页不用动（注意 APK 是 gitignore 的构建产物，不入库）。

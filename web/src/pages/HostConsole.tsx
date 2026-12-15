@@ -27,6 +27,11 @@ export default function HostConsole() {
   const [kycOpen, setKycOpen] = useState(false)
   const [rejecting, setRejecting] = useState<Invitation | null>(null)
   const [rejectReason, setRejectReason] = useState('')
+  // v3.72：APP 下载入口——主播在电脑端打开工作台时，扫码把客户端装到手机上。
+  // 二维码图片由网关同源提供（web/public/qr.png，构建后位于站点根 /qr.png），
+  // 内容指向 nginx 的 /app-download/ 下载页（不是直链 APK，微信内置浏览器打不开时仍可引导）。
+  const [apkOpen, setApkOpen] = useState(false)
+  const APK_DOWNLOAD_URL = 'http://82.156.54.232/app-download/'
   // 作品集（v2.2）
   const [portfolios, setPortfolios] = useState<Portfolio[]>([])
   const [pfoOpen, setPfoOpen] = useState(false)
@@ -213,7 +218,10 @@ export default function HostConsole() {
   return (
     <>
       <PageHead title="主播端工作台" desc="主动开播、查看付费邀请、接麦后进入一对一连线"
-        action={<button className="btn" onClick={() => navigate('/bills')}>分账与账单</button>} />
+        action={<>
+          <button className="btn" onClick={() => setApkOpen(true)}>APP下载</button>
+          <button className="btn" onClick={() => navigate('/bills')}>分账与账单</button>
+        </>} />
       <Notice>
         你是<strong>主播端</strong>，本平台仅允许已实名且资质审核通过的主播主动开播。
         开播表示「可接受一对一付费连麦邀请」，<strong>不产生公开推流、不设直播广场</strong>；
@@ -456,6 +464,19 @@ export default function HostConsole() {
             <input value={rejectReason} onChange={(e) => setRejectReason(e.target.value)} placeholder="例如：当前时段已排满" />
           </div>
           <Notice tone="warn">拒麦后本次 {fmtFen(rejecting.amount_fen)} 将原路退回用户，操作会进入审计链。</Notice>
+        </Modal>
+      )}
+      {apkOpen && (
+        <Modal title="连线 APP 下载" onClose={() => setApkOpen(false)}
+          footer={<><button className="btn" onClick={() => setApkOpen(false)}>关闭</button>
+            <button className="btn btn-primary" onClick={() => window.open(APK_DOWNLOAD_URL, '_blank', 'noopener')}>在浏览器打开下载页</button></>}>
+          <div style={{ textAlign: 'center' }}>
+            <img src="/qr.png" alt="连线 APP 下载二维码" width="220" height="220"
+              style={{ display: 'block', margin: '0 auto', borderRadius: 10, background: '#fff' }} />
+            <p className="small mt-16"><strong>手机扫码下载 Android 客户端（v1.4.0）</strong></p>
+            <p className="tiny dim">仅支持 Android；安装时如提示「未知来源」请允许本次安装。
+              微信内打开若无法直接下载，请点右上角菜单「在浏览器中打开」。</p>
+          </div>
         </Modal>
       )}
       <KycModal open={kycOpen} onClose={() => setKycOpen(false)} onDone={(u) => setUser(u)} optional />
