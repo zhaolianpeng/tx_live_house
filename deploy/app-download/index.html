@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>连线 APP 下载</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: #f5f1e8; color: #1f2937;
+    min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px;
+  }
+  .card {
+    background: rgba(255,255,255,.92); border-radius: 18px; padding: 32px 28px;
+    max-width: 420px; width: 100%; text-align: center;
+    box-shadow: 0 16px 48px rgba(31,41,55,.12);
+  }
+  h1 { font-size: 22px; margin-bottom: 6px; }
+  .sub { color: #6b7280; font-size: 14px; margin-bottom: 20px; }
+  .ver { display: inline-block; background: #eef4fb; color: #0b6bcb; border-radius: 999px;
+         padding: 4px 12px; font-size: 13px; margin-bottom: 20px; }
+  .dl {
+    display: block; width: 100%; padding: 14px 0; border-radius: 12px;
+    background: #0b6bcb; color: #fff; font-size: 17px; font-weight: 600;
+    text-decoration: none; margin-bottom: 14px;
+  }
+  .dl:active { background: #084f98; }
+  .tips { color: #6b7280; font-size: 13px; line-height: 1.7; text-align: left; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>连线</h1>
+    <p class="sub">合规一对一音视频服务平台</p>
+    <span class="ver">Android v1.4.0</span>
+    <a class="dl" href="live-platform.apk" download>下载 APK</a>
+    <div class="tips">
+      仅支持 Android 设备；安装时如提示「未知来源」，请在系统设置中允许本次安装。<br>
+      微信内打开若无法直接下载，请点击右上角菜单选择「在浏览器中打开」后再下载。
+    </div>
+  </div>
+</body>
+</html>

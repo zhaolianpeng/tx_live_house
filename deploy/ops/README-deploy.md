@@ -454,3 +454,23 @@ sudo systemctl start live-platform
 | 日期 | 从 → 到 | 结果 |
 |---|---|---|
 | 2026-12-14 | 2026-11-17 构建的版本（本文档记载至 v3.29a）→ v3.71 | 存量数据直接升级，未清库。停服到十端口全部 200 约 2 秒；升级前后 854 行 / 46 张逻辑表一致；管理员与演示用户用原口令登录成功；审计链 267 条校验完整；管理端只读接口均 200，普通用户访问管理端 403；`healthcheck.sh` 退出码 0。回滚副本在 `.rollback/20261214-pre-v3.71/`，升级前备份为 `liveplatform-2026-12-14-1755.sql.gz`。未在服务器上重跑冒烟（需清库）；公网 18080 是否可达未从服务器外部确认 |
+
+## 9. APP 分发（APK 托管与二维码下载入口，2026-12-14）
+
+**公网下载页**：`http://82.156.54.232/app-download/`（落地页 + `qr.png` 二维码 + `live-platform.apk`）。
+
+- 静态目录：`/opt/app-downloads/`（ubuntu 属主，文件 644）。
+- nginx：`location /app-download/ { alias /opt/app-downloads/; }` 加在**两处**——
+  `sites-enabled/geckokeeper.conf`（`server_name 82.156.54.232` 的精确匹配块，**80 端口上
+  直接用 IP 访问的流量全部进它**，不加在这里二维码扫出来就是 404；这是本次踩到的坑）
+  和 `sites-enabled/gaokao-api`（`default_server` 兜底）。修改前各自备份为
+  `sites-available/*.bak.appdownload-20261214`。
+- 二维码：内容为下载页 URL `http://82.156.54.232/app-download/`（指向落地页而不是直链 APK，
+  微信内置浏览器打不开 APK 时还能引导用户跳系统浏览器）。本机 `npm i qrcode` 生成，
+  `jsqr` 回读验证可解码；生成物与落地页收在仓库 `deploy/app-download/`。
+- MIS 入口：`/home/ubuntu/gaokao-ai-backend/backend/admin/index.html` 顶栏 `toolbar-actions`
+  加「APP下载」按钮 + 弹层显示二维码。该页由 Gin 每请求从磁盘读取（`c.File("admin/index.html")`），
+  **改完即生效，无需重启**；改前备份为同目录 `index.html.bak.appdownload-20261214`。
+
+**换新 APK**：本机 `android/dist/live-platform.apk` 覆盖 `/opt/app-downloads/live-platform.apk`
+即可，二维码与落地页不用动（注意 APK 是 gitignore 的构建产物，不入库）。
